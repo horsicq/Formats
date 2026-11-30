@@ -24922,6 +24922,8 @@ QString XBinary::getiOSVersionFromDarwin(quint32 nDarwin)
     else if (nDarwin == 22) sResult = QString("16.X");
     else if (nDarwin == 23) sResult = QString("17.X");
     else if (nDarwin == 24) sResult = QString("18.X");
+    else if (nDarwin == 25) sResult = QString("26.X");
+    else if (nDarwin == 27) sResult = QString("27.X");
 
     return sResult;
 }
