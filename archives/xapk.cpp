@@ -290,6 +290,31 @@ QList<XAPK::APK_SIG_BLOCK_RECORD> XAPK::getAPKSignaturesBlockRecordsList()
     return listResult;
 }
 
+QList<quint32> XAPK::getAPKSigningBlockIDs(PDSTRUCT *pPdStruct)
+{
+    QList<quint32> listIDs;
+    const ZIP_DIRECTORY directory = readDirectory(findECDOffset(pPdStruct), pPdStruct);
+    if (!directory.bValid || directory.bZip64 || directory.nCentralDirectorySize < (qint64)sizeof(CENTRALDIRECTORYFILEHEADER)) return listIDs;
+
+    const qint64 nMagic = findAPKSignBlockOffset(pPdStruct);
+    if (nMagic < 8) return listIDs;
+    const quint64 nBlockSize = read_uint64(nMagic - 8);
+    if (!nBlockSize || nBlockSize > (quint64)nMagic + 8) return listIDs;
+    const qint64 nBlockStart = nMagic + 8 - (qint64)nBlockSize;
+    if (read_uint64(nBlockStart) != nBlockSize) return listIDs;
+
+    // Preserve the signature database's historical ID/size interpretation.
+    const qint64 nEnd = nMagic - 8;
+    for (qint64 nOffset = nBlockStart + 8; nOffset <= nEnd && nEnd - nOffset >= 8 && listIDs.size() < 4096 && XBinary::isPdStructNotCanceled(pPdStruct);) {
+        const quint32 nID = read_uint32(nOffset);
+        const quint32 nDataSize = read_uint32(nOffset + 4);
+        listIDs.append(nID);
+        if (nID == 0x42726577 || nID == 0) break;
+        nOffset += 8 + (qint64)nDataSize;
+    }
+    return listIDs;
+}
+
 bool XAPK::isAPKSignatureBlockRecordPresent(QList<APK_SIG_BLOCK_RECORD> *pList, quint32 nID)
 {
     return (getAPKSignatureBlockRecord(pList, nID).nID == nID);

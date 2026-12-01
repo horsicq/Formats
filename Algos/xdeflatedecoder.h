@@ -29,6 +29,10 @@ class XDeflateDecoder : public QObject {
 public:
     explicit XDeflateDecoder(QObject *parent = nullptr);
     static bool decompress(XBinary::DATAPROCESS_STATE *pDecompressState, XBinary::PDSTRUCT *pPdStruct = nullptr, bool bAcceptExactOutputAtEOF = false);
+    // Bounded raw DEFLATE for an already bounded input. Prefix reads can finish
+    // at the output limit or when the caller's input window is exhausted.
+    static bool decompressRaw(const QByteArray &baInput, qint32 nMaxOutput, bool bPrefix, QByteArray *pOutput,
+                              XBinary::PDSTRUCT *pPdStruct = nullptr);
     static bool decompress64(XBinary::DATAPROCESS_STATE *pDecompressState, XBinary::PDSTRUCT *pPdStruct = nullptr);
     static bool decompress_zlib(XBinary::DATAPROCESS_STATE *pDecompressState, XBinary::PDSTRUCT *pPdStruct = nullptr);
     static bool compress(XBinary::DATAPROCESS_STATE *pCompressState, XBinary::PDSTRUCT *pPdStruct = nullptr, int nCompressionLevel = Z_DEFAULT_COMPRESSION);

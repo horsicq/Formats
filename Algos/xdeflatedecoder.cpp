@@ -10490,6 +10490,48 @@ bool XDeflateDecoder::decompress(XBinary::DATAPROCESS_STATE *pDecompressState, X
     return bResult;
 }
 
+bool XDeflateDecoder::decompressRaw(const QByteArray &baInput, qint32 nMaxOutput, bool bPrefix, QByteArray *pOutput, XBinary::PDSTRUCT *pPdStruct)
+{
+    if (!pOutput || nMaxOutput < 0 || (quint64)baInput.size() > (std::numeric_limits<uInt>::max)() || XBinary::isPdStructStopped(pPdStruct)) return false;
+
+    z_stream stream = {};
+    if (X_inflateInit2(&stream, -MAX_WBITS) != Z_OK) return false;
+
+    stream.next_in = reinterpret_cast<quint8 *>(const_cast<char *>(baInput.constData()));
+    stream.avail_in = (uInt)baInput.size();
+    QByteArray baOutput;
+    char aOutput[N_BUFFER_SIZE];
+    bool bResult = false;
+    while (!XBinary::isPdStructStopped(pPdStruct)) {
+        if (bPrefix && baOutput.size() == nMaxOutput) {
+            bResult = true;
+            break;
+        }
+        // A strict read needs one byte beyond the limit to distinguish a
+        // complete stream of exactly that size from a longer stream.
+        const qint32 nOutput = (qint32)qMin((qint64)sizeof(aOutput), (qint64)nMaxOutput - baOutput.size() + (bPrefix ? 0 : 1));
+        const uInt nPreviousInput = stream.avail_in;
+        stream.next_out = reinterpret_cast<quint8 *>(aOutput);
+        stream.avail_out = (uInt)nOutput;
+        const int nStatus = X_inflate(&stream, Z_NO_FLUSH);
+        if (nStatus != Z_OK && nStatus != Z_STREAM_END && nStatus != Z_BUF_ERROR) break;
+        const qint32 nWritten = nOutput - (qint32)stream.avail_out;
+        if (nWritten > nMaxOutput - baOutput.size()) break;
+        baOutput.append(aOutput, nWritten);
+        if (nStatus == Z_STREAM_END) {
+            bResult = true;
+            break;
+        }
+        if (nWritten == 0 && stream.avail_in == nPreviousInput) {
+            bResult = bPrefix && stream.avail_in == 0;
+            break;
+        }
+    }
+    X_inflateEnd(&stream);
+    if (bResult) *pOutput = baOutput;
+    return bResult;
+}
+
 bool XDeflateDecoder::decompress64(XBinary::DATAPROCESS_STATE *pDecompressState, XBinary::PDSTRUCT *pPdStruct)
 {
     Q_UNUSED(pPdStruct)

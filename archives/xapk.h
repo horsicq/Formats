@@ -65,6 +65,7 @@ public:
     };
 
     QList<APK_SIG_BLOCK_RECORD> getAPKSignaturesBlockRecordsList();
+    QList<quint32> getAPKSigningBlockIDs(PDSTRUCT *pPdStruct = nullptr);
     static bool isAPKSignatureBlockRecordPresent(QList<APK_SIG_BLOCK_RECORD> *pList, quint32 nID);
     static APK_SIG_BLOCK_RECORD getAPKSignatureBlockRecord(QList<APK_SIG_BLOCK_RECORD> *pList, quint32 nID);
 
