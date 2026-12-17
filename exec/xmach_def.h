@@ -1256,6 +1256,76 @@ struct dyld_chained_import_addend64 {
     quint64 addend;
 };
 
+// dyld_chained_starts_in_segment::pointer_format
+const quint16 S_DYLD_CHAINED_PTR_ARM64E = 1;                // stride 8, unauth target is vmaddr
+const quint16 S_DYLD_CHAINED_PTR_64 = 2;                    // target is vmaddr
+const quint16 S_DYLD_CHAINED_PTR_32 = 3;
+const quint16 S_DYLD_CHAINED_PTR_32_CACHE = 4;
+const quint16 S_DYLD_CHAINED_PTR_32_FIRMWARE = 5;
+const quint16 S_DYLD_CHAINED_PTR_64_OFFSET = 6;             // target is vm offset
+const quint16 S_DYLD_CHAINED_PTR_ARM64E_KERNEL = 7;         // stride 4, unauth target is vm offset
+const quint16 S_DYLD_CHAINED_PTR_64_KERNEL_CACHE = 8;
+const quint16 S_DYLD_CHAINED_PTR_ARM64E_USERLAND = 9;       // stride 8, unauth target is vm offset
+const quint16 S_DYLD_CHAINED_PTR_ARM64E_FIRMWARE = 10;      // stride 4, unauth target is vmaddr
+const quint16 S_DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE = 11;  // stride 1, x86_64 kernel caches
+const quint16 S_DYLD_CHAINED_PTR_ARM64E_USERLAND24 = 12;    // stride 8, unauth target is vm offset, 24-bit bind
+const quint16 S_DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE = 13;  // stride 8, regular/auth targets both vm offsets
+const quint16 S_DYLD_CHAINED_PTR_ARM64E_SEGMENTED = 14;     // stride 4, rebase offsets use segIndex and segOffset
+
+// dyld_chained_starts_in_segment::page_start
+const quint16 S_DYLD_CHAINED_PTR_START_NONE = 0xFFFF;  // used in page_start[] to denote a page with no fixups
+const quint16 S_DYLD_CHAINED_PTR_START_MULTI = 0x8000;  // used in page_start[] to denote a page which has multiple starts
+const quint16 S_DYLD_CHAINED_PTR_START_LAST = 0x8000;   // used in chain_starts[] to denote last start in list for page
+
+// DYLD_CHAINED_PTR_64 / DYLD_CHAINED_PTR_64_OFFSET
+struct dyld_chained_ptr_64_rebase {
+    quint64 target : 36, high8 : 8, reserved : 7, next : 12, bind : 1;
+};
+
+struct dyld_chained_ptr_64_bind {
+    quint64 ordinal : 24, addend : 8, reserved : 19, next : 12, bind : 1;
+};
+
+// DYLD_CHAINED_PTR_ARM64E
+struct dyld_chained_ptr_arm64e_rebase {
+    quint64 target : 43, high8 : 8, next : 11, bind : 1, auth : 1;
+};
+
+struct dyld_chained_ptr_arm64e_bind {
+    quint64 ordinal : 16, zero : 16, addend : 19, next : 11, bind : 1, auth : 1;
+};
+
+struct dyld_chained_ptr_arm64e_auth_rebase {
+    quint64 target : 32, diversity : 16, addrDiv : 1, key : 2, next : 11, bind : 1, auth : 1;
+};
+
+struct dyld_chained_ptr_arm64e_auth_bind {
+    quint64 ordinal : 16, zero : 16, diversity : 16, addrDiv : 1, key : 2, next : 11, bind : 1, auth : 1;
+};
+
+// DYLD_CHAINED_PTR_ARM64E_USERLAND24
+struct dyld_chained_ptr_arm64e_bind24 {
+    quint64 ordinal : 24, zero : 8, addend : 19, next : 11, bind : 1, auth : 1;
+};
+
+struct dyld_chained_ptr_arm64e_auth_bind24 {
+    quint64 ordinal : 24, zero : 8, diversity : 16, addrDiv : 1, key : 2, next : 11, bind : 1, auth : 1;
+};
+
+// DYLD_CHAINED_PTR_32
+struct dyld_chained_ptr_32_rebase {
+    quint32 target : 26, next : 5, bind : 1;
+};
+
+struct dyld_chained_ptr_32_bind {
+    quint32 ordinal : 20, addend : 6, next : 5, bind : 1;
+};
+
+// DYLD_CHAINED_PTR_64_KERNEL_CACHE, DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE
+struct dyld_chained_ptr_64_kernel_cache_rebase {
+    quint64 target : 30, cacheLevel : 2, diversity : 16, addrDiv : 1, key : 2, next : 12, isAuth : 1;
+};
+
 }  // namespace XMACH_DEF
 
 #endif  // QMACH_DEF_H

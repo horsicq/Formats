@@ -150,6 +150,86 @@ const quint32 S_ELF_NOTE_OS_FREEBSD = 3;
 const quint32 S_ELF_NOTE_OS_NETBSD = 4;
 const quint32 S_ELF_NOTE_OS_SYLLABLE = 5;
 
+// Additional constants (lane elf, additive)
+const quint16 S_SHN_LORESERVE = 0xFF00;
+
+const quint32 S_DT_SYMENT = 11;
+const quint32 S_DT_SONAME = 14;
+const quint32 S_DT_RPATH = 15;
+const quint32 S_DT_REL = 17;
+const quint32 S_DT_RELSZ = 18;
+const quint32 S_DT_RELENT = 19;
+const quint32 S_DT_PLTREL = 20;
+const quint32 S_DT_JMPREL = 23;
+const quint32 S_DT_RELRSZ = 35;
+const quint32 S_DT_RELR = 36;
+const quint32 S_DT_RELRENT = 37;
+const quint32 S_DT_ANDROID_RELR = 0x6fffe000;
+const quint32 S_DT_ANDROID_RELRSZ = 0x6fffe001;
+const quint32 S_DT_GNU_HASH = 0x6ffffef5;
+const quint32 S_DT_DEPAUDIT = 0x6ffffefb;
+const quint32 S_DT_AUDIT = 0x6ffffefc;
+const quint32 S_DT_VERSYM = 0x6ffffff0;
+const quint32 S_DT_VERDEF = 0x6ffffffc;
+const quint32 S_DT_VERDEFNUM = 0x6ffffffd;
+const quint32 S_DT_VERNEED = 0x6ffffffe;
+const quint32 S_DT_VERNEEDNUM = 0x6fffffff;
+const quint32 S_DT_AUXILIARY = 0x7ffffffd;
+const quint32 S_DT_FILTER = 0x7fffffff;
+
+const quint32 S_PT_GNU_PROPERTY = 0x6474e553;
+
+const quint32 S_SHT_STRTAB = 3;
+const quint32 S_SHT_HASH = 5;
+const quint32 S_SHT_NOBITS = 8;
+const quint32 S_SHT_SYMTAB_SHNDX = 18;
+const quint32 S_SHT_RELR = 19;
+const quint32 S_SHT_ANDROID_RELR = 0x6fffff00;
+const quint32 S_SHT_GNU_verdef = 0x6ffffffd;
+const quint32 S_SHT_GNU_verneed = 0x6ffffffe;
+const quint32 S_SHT_GNU_versym = 0x6fffffff;
+
+const quint16 S_EM_SPARC = 2;
+const quint16 S_EM_386 = 3;
+const quint16 S_EM_MIPS = 8;
+const quint16 S_EM_SPARC32PLUS = 18;
+const quint16 S_EM_PPC = 20;
+const quint16 S_EM_PPC64 = 21;
+const quint16 S_EM_ARM = 40;
+const quint16 S_EM_SPARCV9 = 43;
+const quint16 S_EM_X86_64 = 62;
+const quint16 S_EM_AARCH64 = 183;
+const quint16 S_EM_RISCV = 243;
+
+// Note types, owner "GNU"
+const quint32 S_NT_GNU_ABI_TAG = 1;
+const quint32 S_NT_GNU_HWCAP = 2;
+const quint32 S_NT_GNU_BUILD_ID = 3;
+const quint32 S_NT_GNU_GOLD_VERSION = 4;
+const quint32 S_NT_GNU_PROPERTY_TYPE_0 = 5;
+// Note types, owner "CORE" / "LINUX" (core files)
+const quint32 S_NT_PRSTATUS = 1;
+const quint32 S_NT_PRFPREG = 2;
+const quint32 S_NT_PRPSINFO = 3;
+const quint32 S_NT_TASKSTRUCT = 4;
+const quint32 S_NT_AUXV = 6;
+const quint32 S_NT_SIGINFO = 0x53494749;
+const quint32 S_NT_FILE = 0x46494c45;
+
+// GNU property types (NT_GNU_PROPERTY_TYPE_0)
+const quint32 S_GNU_PROPERTY_STACK_SIZE = 1;
+const quint32 S_GNU_PROPERTY_NO_COPY_ON_PROTECTED = 2;
+const quint32 S_GNU_PROPERTY_AARCH64_FEATURE_1_AND = 0xc0000000;
+const quint32 S_GNU_PROPERTY_X86_FEATURE_1_AND = 0xc0000002;
+const quint32 S_GNU_PROPERTY_X86_ISA_1_NEEDED = 0xc0008002;
+
+const quint16 S_VER_NDX_LOCAL = 0;
+const quint16 S_VER_NDX_GLOBAL = 1;
+const quint16 S_VERSYM_HIDDEN = 0x8000;
+const quint16 S_VERSYM_VERSION = 0x7fff;
+const quint16 S_VER_FLG_BASE = 0x1;
+const quint16 S_VER_FLG_WEAK = 0x2;
+
 struct Elf32_Ehdr {
     quint8 e_ident[S_EI_NIDENT]; /* ident bytes */
     quint16 e_type;              /* file type */
@@ -338,6 +418,38 @@ struct Elf64_Rela {
     quint64 r_offset;
     quint64 r_info;
     qint64 r_addend;
+};
+
+// Symbol versioning (identical layout for ELFCLASS32 and ELFCLASS64)
+struct Elf_Verdef {
+    quint16 vd_version;
+    quint16 vd_flags;
+    quint16 vd_ndx;
+    quint16 vd_cnt;
+    quint32 vd_hash;
+    quint32 vd_aux;
+    quint32 vd_next;
+};
+
+struct Elf_Verdaux {
+    quint32 vda_name;
+    quint32 vda_next;
+};
+
+struct Elf_Verneed {
+    quint16 vn_version;
+    quint16 vn_cnt;
+    quint32 vn_file;
+    quint32 vn_aux;
+    quint32 vn_next;
+};
+
+struct Elf_Vernaux {
+    quint32 vna_hash;
+    quint16 vna_flags;
+    quint16 vna_other;
+    quint32 vna_name;
+    quint32 vna_next;
 };
 
 }  // namespace XELF_DEF

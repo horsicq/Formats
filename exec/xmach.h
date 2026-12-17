@@ -862,7 +862,188 @@ public:
     virtual QList<QString> getSearchSignatures() override;
     virtual XBinary *createInstance(QIODevice *pDevice, bool bIsImage = false, XADDR nModuleAddress = -1) override;
 
+    // Typed views of load commands without a getter of their own.
+    struct VERSION_MIN_RECORD {
+        qint64 nStructOffset;
+        XMACH_DEF::version_min_command version_min;  // cmd tells the platform (LC_VERSION_MIN_*)
+    };
+
+    struct BUILD_VERSION_RECORD {
+        qint64 nStructOffset;
+        XMACH_DEF::build_version_command build_version;
+        QList<XMACH_DEF::build_tool_version> listTools;  // capped by cmdsize
+    };
+
+    struct THREAD_RECORD {
+        qint64 nCommandOffset;  // LC_THREAD / LC_UNIXTHREAD command
+        quint32 nCommand;
+        qint64 nStructOffset;  // state header {flavor, count}
+        quint32 flavor;
+        quint32 count;  // number of 32-bit words of the state
+        qint64 nStateOffset;
+        qint64 nStateSize;
+        QList<quint32> listStateWords;  // raw state, file byte order decoded
+        bool bIsEntryPointValid;
+        quint64 nEntryPoint;  // pc/eip/rip/srr0 of a known thread state flavor
+    };
+
+    struct ROUTINES_RECORD {
+        qint64 nStructOffset;
+        bool bIs64;
+        XMACH_DEF::routines_command_64 routines;  // 32-bit values are widened
+    };
+
+    struct STRING_COMMAND_RECORD {
+        qint64 nStructOffset;
+        quint32 nCommand;
+        quint32 nCommandSize;
+        quint32 nStringOffset;  // lc_str offset from the start of the command
+        QString sString;
+    };
+
+    struct PREBOUND_DYLIB_RECORD {
+        qint64 nStructOffset;
+        XMACH_DEF::prebound_dylib_command prebound_dylib;
+        QString sName;
+        QByteArray baLinkedModules;  // bit vector, one bit per module
+    };
+
+    struct TWOLEVEL_HINT_RECORD {
+        qint64 nStructOffset;
+        quint32 isub_image;
+        quint32 itoc;
+    };
+
+    struct FILESET_ENTRY_RECORD {
+        qint64 nStructOffset;
+        XMACH_DEF::fileset_entry_command fileset_entry;
+        QString sEntryId;
+    };
+
+    // dyld info opcode streams (LC_DYLD_INFO / LC_DYLD_INFO_ONLY) decoded to records.
+    struct DYLD_REBASE_RECORD {
+        qint64 nOpcodeOffset;  // file offset of the DO_REBASE opcode
+        quint32 nType;         // REBASE_TYPE_*
+        qint32 nSegmentIndex;
+        quint64 nSegmentOffset;
+        XADDR nAddress;  // segment vmaddr + offset
+    };
+
+    struct DYLD_BIND_RECORD {
+        qint64 nOpcodeOffset;  // file offset of the DO_BIND opcode
+        quint32 nOpcodeType;   // OPCODE_TYPE_BIND / OPCODE_TYPE_WEAK_BIND / OPCODE_TYPE_LAZY_BIND
+        quint32 nType;         // BIND_TYPE_*
+        qint32 nSegmentIndex;
+        quint64 nSegmentOffset;
+        XADDR nAddress;  // segment vmaddr + offset
+        qint64 nLibraryOrdinal;  // > 0 dylib, 0 self, -1 main executable, -2 flat lookup, -3 weak lookup
+        QString sSymbol;
+        quint32 nSymbolFlags;  // BIND_SYMBOL_FLAGS_*
+        qint64 nAddend;
+    };
+
+    // Export trie (LC_DYLD_EXPORTS_TRIE or the export part of LC_DYLD_INFO).
+    struct EXPORT_TRIE_RECORD {
+        qint64 nNodeOffset;  // file offset of the terminal node
+        QString sName;
+        quint64 nFlags;    // EXPORT_SYMBOL_FLAGS_*
+        quint64 nAddress;  // offset from the mach header (not for re-exports)
+        quint64 nOther;    // re-export: library ordinal; stub and resolver: resolver offset
+        QString sImportName;  // re-export: name in the other library (empty = same name)
+    };
+
+    // Chained fixups (LC_DYLD_CHAINED_FIXUPS).
+    struct CHAINED_STARTS_RECORD {
+        qint64 nStructOffset;  // dyld_chained_starts_in_segment
+        qint32 nSegmentIndex;
+        XMACH_DEF::dyld_chained_starts_in_segment starts;  // page_start[0] is also listPageStarts[0]
+        QList<quint16> listPageStarts;
+    };
+
+    struct CHAINED_IMPORT_RECORD {
+        qint64 nStructOffset;
+        qint32 nIndex;
+        qint32 nLibraryOrdinal;  // sign-extended special ordinals (-1, -2, -3)
+        bool bWeakImport;
+        quint32 nNameOffset;
+        qint64 nAddend;
+        QString sName;
+    };
+
+    struct CHAINED_FIXUP_RECORD {
+        qint64 nOffset;  // file offset of the pointer
+        qint32 nSegmentIndex;
+        qint32 nPageIndex;
+        quint16 nPointerFormat;  // DYLD_CHAINED_PTR_*
+        quint64 nRawValue;
+        bool bIsBind;
+        bool bIsAuth;
+        quint32 nOrdinal;  // bind: index into the imports table
+        qint64 nAddend;    // bind
+        quint64 nTarget;   // rebase: target as stored (vmaddr or vm offset, see format)
+        quint32 nHigh8;
+        quint32 nNext;
+        quint32 nKey;
+        bool bAddrDiv;
+        quint32 nDiversity;
+        QString sSymbol;  // bind: imported symbol name
+    };
+
+    XMACH_DEF::entry_point_command get_entry_point_command();
+    XMACH_DEF::build_version_command get_build_version_command();
+    XMACH_DEF::twolevel_hints_command get_twolevel_hints_command();
+    XMACH_DEF::routines_command _read_routines_command(qint64 nOffset);
+    XMACH_DEF::routines_command_64 _read_routines_command_64(qint64 nOffset);
+    XMACH_DEF::prebound_dylib_command _read_prebound_dylib_command(qint64 nOffset);
+    XMACH_DEF::fileset_entry_command _read_fileset_entry_command(qint64 nOffset);
+    XMACH_DEF::dyld_chained_starts_in_segment _read_dyld_chained_starts_in_segment(qint64 nOffset);
+
+    QList<VERSION_MIN_RECORD> getVersionMinRecords();
+    QList<VERSION_MIN_RECORD> getVersionMinRecords(QList<COMMAND_RECORD> *pListCommandRecords);
+    QList<BUILD_VERSION_RECORD> getBuildVersionRecords();
+    QList<BUILD_VERSION_RECORD> getBuildVersionRecords(QList<COMMAND_RECORD> *pListCommandRecords);
+    QList<THREAD_RECORD> getThreadRecords();
+    QList<THREAD_RECORD> getThreadRecords(QList<COMMAND_RECORD> *pListCommandRecords);
+    QList<ROUTINES_RECORD> getRoutinesRecords();
+    QList<ROUTINES_RECORD> getRoutinesRecords(QList<COMMAND_RECORD> *pListCommandRecords);
+    // LC_SUB_FRAMEWORK, LC_SUB_UMBRELLA, LC_SUB_CLIENT, LC_SUB_LIBRARY, LC_LOAD_DYLINKER, LC_ID_DYLINKER,
+    // LC_DYLD_ENVIRONMENT, LC_RPATH: every command whose payload is one lc_str right after the header.
+    QList<STRING_COMMAND_RECORD> getStringCommandRecords(quint32 nCommandID);
+    QList<STRING_COMMAND_RECORD> getStringCommandRecords(quint32 nCommandID, QList<COMMAND_RECORD> *pListCommandRecords);
+    QList<PREBOUND_DYLIB_RECORD> getPreboundDylibRecords();
+    QList<PREBOUND_DYLIB_RECORD> getPreboundDylibRecords(QList<COMMAND_RECORD> *pListCommandRecords);
+    QList<TWOLEVEL_HINT_RECORD> getTwoLevelHintRecords();
+    QList<TWOLEVEL_HINT_RECORD> getTwoLevelHintRecords(QList<COMMAND_RECORD> *pListCommandRecords);
+    QList<FILESET_ENTRY_RECORD> getFilesetEntryRecords();
+    QList<FILESET_ENTRY_RECORD> getFilesetEntryRecords(QList<COMMAND_RECORD> *pListCommandRecords);
+
+    QList<DYLD_REBASE_RECORD> getDyldRebaseRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<DYLD_REBASE_RECORD> decodeDyldRebaseOpcodes(qint64 nOffset, qint64 nSize, QList<SEGMENT_RECORD> *pListSegmentRecords, PDSTRUCT *pPdStruct = nullptr);
+    // nOpcodeType: OPCODE_TYPE_BIND, OPCODE_TYPE_WEAK_BIND or OPCODE_TYPE_LAZY_BIND
+    QList<DYLD_BIND_RECORD> getDyldBindRecords(quint32 nOpcodeType, PDSTRUCT *pPdStruct = nullptr);
+    QList<DYLD_BIND_RECORD> decodeDyldBindOpcodes(quint32 nOpcodeType, qint64 nOffset, qint64 nSize, QList<SEGMENT_RECORD> *pListSegmentRecords,
+                                                  PDSTRUCT *pPdStruct = nullptr);
+
+    OFFSETSIZE getExportTrieOffsetSize();
+    QList<EXPORT_TRIE_RECORD> getExportTrieRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<EXPORT_TRIE_RECORD> getExportTrieRecords(qint64 nOffset, qint64 nSize, PDSTRUCT *pPdStruct = nullptr);
+
+    XMACH_DEF::dyld_chained_fixups_header get_dyld_chained_fixups_header();
+    QList<CHAINED_STARTS_RECORD> getChainedStartsRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<CHAINED_IMPORT_RECORD> getChainedImportRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<CHAINED_FIXUP_RECORD> getChainedFixupRecords(PDSTRUCT *pPdStruct = nullptr);
+    static qint32 getChainedPointerStride(quint16 nPointerFormat);
+    static QMap<quint64, QString> getDyldChainedPointerFormats();
+    static QMap<quint64, QString> getDyldChainedPointerFormatsS();
+
+    QList<FUNCTION_RECORD> getFunctionRecords(qint64 nOffset, qint64 nSize, PDSTRUCT *pPdStruct);
+
 private:
+    static QString _getFixedString(const char *pData, qint32 nMaxSize);
+    QByteArray _readLinkeditBlob(qint64 nOffset, qint64 nSize, qint64 nLimit);
+    void _getExportTrieRecords(const QByteArray &baData, qint64 nDataOffset, qint64 nStartNode, const QString &sPrefix, QList<EXPORT_TRIE_RECORD> *pListRecords,
+                               PDSTRUCT *pPdStruct);
+
     INTERNAL_INFO m_internalInfo;
 };
 

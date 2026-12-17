@@ -96,6 +96,26 @@ public:
     qint64 getArchitectureOffset(qint32 nIndex);
     qint64 getArchitectureSize(qint32 nIndex);
     bool isArchitectureValid(qint32 nIndex);
+
+    // Every fat_arch / fat_arch_64 entry that lies inside the file, also when the table is cut or a
+    // slice is out of range (isValid()/getNumberOfRecords() then report 0). Open one slice with
+    // SubDevice(pDevice, offset, size) + XMACH, see bIsMachO.
+    struct SLICE_RECORD {
+        qint32 nIndex;
+        qint64 nStructOffset;
+        quint32 cputype;
+        quint32 cpusubtype;
+        quint64 offset;
+        quint64 size;
+        quint32 align;
+        quint32 reserved;
+        QString sArch;
+        bool bIsRangeValid;  // inside the file, aligned, after the table
+        bool bIsMachO;       // the slice is a valid Mach-O (XMACH::isValid)
+    };
+
+    QList<SLICE_RECORD> getSliceRecords(PDSTRUCT *pPdStruct = nullptr);
+    qint32 getNumberOfDeclaredArchitectures();  // nfat_arch as stored
     virtual QList<QString> getSearchSignatures() override;
     virtual XBinary *createInstance(QIODevice *pDevice, bool bIsImage = false, XADDR nModuleAddress = -1) override;
 

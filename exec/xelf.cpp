@@ -20,6 +20,65 @@
  */
 #include "xelf.h"
 
+// Clamp an (offset, size) region to the device size: returns 0 when the offset is outside the device.
+static qint64 _xelfClampSize(qint64 nOffset, qint64 nSize, qint64 nTotalSize)
+{
+    qint64 nResult = 0;
+
+    if ((nOffset >= 0) && (nSize > 0) && (nTotalSize > 0) && (nOffset < nTotalSize)) {
+        nResult = qMin(nSize, nTotalSize - nOffset);
+    }
+
+    return nResult;
+}
+
+static quint32 _xelfGetU32(const uchar *pData, bool bIsBigEndian)
+{
+    return bIsBigEndian ? qFromBigEndian<quint32>(pData) : qFromLittleEndian<quint32>(pData);
+}
+
+static quint64 _xelfGetU64(const uchar *pData, bool bIsBigEndian)
+{
+    return bIsBigEndian ? qFromBigEndian<quint64>(pData) : qFromLittleEndian<quint64>(pData);
+}
+
+// Section header tables are read with one device read and decoded in memory (same values as _readElf*_Shdr)
+static XELF_DEF::Elf32_Shdr _xelfDecodeElf32_Shdr(const uchar *pData, bool bIsBigEndian)
+{
+    XELF_DEF::Elf32_Shdr result = {};
+
+    result.sh_name = _xelfGetU32(pData + 0, bIsBigEndian);
+    result.sh_type = _xelfGetU32(pData + 4, bIsBigEndian);
+    result.sh_flags = _xelfGetU32(pData + 8, bIsBigEndian);
+    result.sh_addr = _xelfGetU32(pData + 12, bIsBigEndian);
+    result.sh_offset = _xelfGetU32(pData + 16, bIsBigEndian);
+    result.sh_size = _xelfGetU32(pData + 20, bIsBigEndian);
+    result.sh_link = _xelfGetU32(pData + 24, bIsBigEndian);
+    result.sh_info = _xelfGetU32(pData + 28, bIsBigEndian);
+    result.sh_addralign = _xelfGetU32(pData + 32, bIsBigEndian);
+    result.sh_entsize = _xelfGetU32(pData + 36, bIsBigEndian);
+
+    return result;
+}
+
+static XELF_DEF::Elf64_Shdr _xelfDecodeElf64_Shdr(const uchar *pData, bool bIsBigEndian)
+{
+    XELF_DEF::Elf64_Shdr result = {};
+
+    result.sh_name = _xelfGetU32(pData + 0, bIsBigEndian);
+    result.sh_type = _xelfGetU32(pData + 4, bIsBigEndian);
+    result.sh_flags = _xelfGetU64(pData + 8, bIsBigEndian);
+    result.sh_addr = _xelfGetU64(pData + 16, bIsBigEndian);
+    result.sh_offset = _xelfGetU64(pData + 24, bIsBigEndian);
+    result.sh_size = _xelfGetU64(pData + 32, bIsBigEndian);
+    result.sh_link = _xelfGetU32(pData + 40, bIsBigEndian);
+    result.sh_info = _xelfGetU32(pData + 44, bIsBigEndian);
+    result.sh_addralign = _xelfGetU64(pData + 48, bIsBigEndian);
+    result.sh_entsize = _xelfGetU64(pData + 56, bIsBigEndian);
+
+    return result;
+}
+
 // clang-format off
 XBinary::XIDSTRING _TABLE_XELF_Types[] = {
     {0,      "NONE"},
@@ -1484,7 +1543,8 @@ quint32 XELF::getSectionStringTable(bool bIs64)
         nResult = getHdr32_shstrndx();
     }
 
-    if (nResult == 0) {
+    // SHN_XINDEX: the real index is in sh_link of section header 0 (more than 0xFF00 sections)
+    if ((nResult == 0) || (nResult == XELF_DEF::S_SHN_XINDEX)) {
         quint64 nOffset = 0;
 
         if (bIs64) {
@@ -1625,12 +1685,30 @@ QList<XELF_DEF::Elf32_Shdr> XELF::getElf32_ShdrList(qint32 nLimit)
             nNumberOfSections = qMin((quint32)nLimit, nNumberOfSections);
         }
 
-        for (quint32 i = 0; i < nNumberOfSections; i++) {
-            XELF_DEF::Elf32_Shdr record = _readElf32_Shdr(nOffset, bIsBigEndian);
+        // Hostile e_shnum / sh_size(0): never read more headers than the device holds
+        quint64 nMaxNumberOfSections = (quint64)_xelfClampSize((qint64)nOffset, (qint64)nNumberOfSections * (qint64)sizeof(XELF_DEF::Elf32_Shdr), getSize()) / sizeof(XELF_DEF::Elf32_Shdr);
+        nNumberOfSections = (quint32)qMin((quint64)nNumberOfSections, nMaxNumberOfSections);
 
-            listResult.append(record);
+        QByteArray baTable;
 
-            nOffset += sizeof(XELF_DEF::Elf32_Shdr);
+        if (nNumberOfSections > 1) {
+            baTable = read_array((qint64)nOffset, (qint64)nNumberOfSections * (qint64)sizeof(XELF_DEF::Elf32_Shdr));
+        }
+
+        if (baTable.size() == (qint64)nNumberOfSections * (qint64)sizeof(XELF_DEF::Elf32_Shdr)) {
+            const uchar *pData = (const uchar *)baTable.constData();
+
+            for (quint32 i = 0; i < nNumberOfSections; i++) {
+                listResult.append(_xelfDecodeElf32_Shdr(pData + (qint64)i * (qint64)sizeof(XELF_DEF::Elf32_Shdr), bIsBigEndian));
+            }
+        } else {
+            for (quint32 i = 0; i < nNumberOfSections; i++) {
+                XELF_DEF::Elf32_Shdr record = _readElf32_Shdr(nOffset, bIsBigEndian);
+
+                listResult.append(record);
+
+                nOffset += sizeof(XELF_DEF::Elf32_Shdr);
+            }
         }
     }
 
@@ -1691,12 +1769,30 @@ QList<XELF_DEF::Elf64_Shdr> XELF::getElf64_ShdrList(qint32 nLimit)
             nNumberOfSections = qMin((quint32)nLimit, nNumberOfSections);
         }
 
-        for (quint32 i = 0; i < nNumberOfSections; i++) {
-            XELF_DEF::Elf64_Shdr record = _readElf64_Shdr(nOffset, bIsBigEndian);
+        // Hostile e_shnum / sh_size(0): never read more headers than the device holds
+        quint64 nMaxNumberOfSections = (quint64)_xelfClampSize((qint64)nOffset, (qint64)nNumberOfSections * (qint64)sizeof(XELF_DEF::Elf64_Shdr), getSize()) / sizeof(XELF_DEF::Elf64_Shdr);
+        nNumberOfSections = (quint32)qMin((quint64)nNumberOfSections, nMaxNumberOfSections);
 
-            listResult.append(record);
+        QByteArray baTable;
 
-            nOffset += sizeof(XELF_DEF::Elf64_Shdr);
+        if (nNumberOfSections > 1) {
+            baTable = read_array((qint64)nOffset, (qint64)nNumberOfSections * (qint64)sizeof(XELF_DEF::Elf64_Shdr));
+        }
+
+        if (baTable.size() == (qint64)nNumberOfSections * (qint64)sizeof(XELF_DEF::Elf64_Shdr)) {
+            const uchar *pData = (const uchar *)baTable.constData();
+
+            for (quint32 i = 0; i < nNumberOfSections; i++) {
+                listResult.append(_xelfDecodeElf64_Shdr(pData + (qint64)i * (qint64)sizeof(XELF_DEF::Elf64_Shdr), bIsBigEndian));
+            }
+        } else {
+            for (quint32 i = 0; i < nNumberOfSections; i++) {
+                XELF_DEF::Elf64_Shdr record = _readElf64_Shdr(nOffset, bIsBigEndian);
+
+                listResult.append(record);
+
+                nOffset += sizeof(XELF_DEF::Elf64_Shdr);
+            }
         }
     }
 
@@ -2086,6 +2182,11 @@ QList<XELF_DEF::Elf32_Phdr> XELF::getElf32_PhdrList(qint32 nLimit)
     quint32 nOffset = getHdr32_phoff();
     bool bIsBigEndian = isBigEndian();
 
+    {
+        quint64 nMaxNumberOfProgramms = (quint64)_xelfClampSize((qint64)nOffset, (qint64)nNumberOfProgramms * (qint64)sizeof(XELF_DEF::Elf32_Phdr), getSize()) / sizeof(XELF_DEF::Elf32_Phdr);
+        nNumberOfProgramms = (quint32)qMin((quint64)nNumberOfProgramms, nMaxNumberOfProgramms);
+    }
+
     for (quint32 i = 0; i < nNumberOfProgramms; i++) {
         XELF_DEF::Elf32_Phdr record = _readElf32_Phdr(nOffset, bIsBigEndian);
 
@@ -2109,6 +2210,11 @@ QList<XELF_DEF::Elf64_Phdr> XELF::getElf64_PhdrList(qint32 nLimit)
 
     quint64 nOffset = getHdr64_phoff();
     bool bIsBigEndian = isBigEndian();
+
+    {
+        quint64 nMaxNumberOfProgramms = (quint64)_xelfClampSize((qint64)nOffset, (qint64)nNumberOfProgramms * (qint64)sizeof(XELF_DEF::Elf64_Phdr), getSize()) / sizeof(XELF_DEF::Elf64_Phdr);
+        nNumberOfProgramms = (quint32)qMin((quint64)nNumberOfProgramms, nMaxNumberOfProgramms);
+    }
 
     for (quint32 i = 0; i < nNumberOfProgramms; i++) {
         XELF_DEF::Elf64_Phdr record = _readElf64_Phdr(nOffset, bIsBigEndian);
@@ -2588,9 +2694,11 @@ QList<XELF::NOTE> XELF::getNotes(QList<XELF_DEF::Elf_Phdr> *pListProgramHeaders)
     for (qint32 i = 0; i < nNumberOfNotes; i++) {
         // TODO Image
         qint64 nOffset = listNotes.at(i).p_offset;
-        qint64 nSize = listNotes.at(i).p_filesz;
+        qint64 nSize = _xelfClampSize(nOffset, (qint64)listNotes.at(i).p_filesz, getSize());
 
-        listResult.append(_getNotes(nOffset, nSize, bIsBigEndian));
+        if (nSize > 0) {
+            listResult.append(_getNotes(nOffset, nSize, bIsBigEndian));
+        }
     }
 
     return listResult;
@@ -2609,9 +2717,11 @@ QList<XELF::NOTE> XELF::getNotes(QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders)
     for (qint32 i = 0; i < nNumberOfNotes; i++) {
         // TODO Image
         qint64 nOffset = listNotes.at(i).sh_offset;
-        qint64 nSize = listNotes.at(i).sh_size;
+        qint64 nSize = _xelfClampSize(nOffset, (qint64)listNotes.at(i).sh_size, getSize());
 
-        listResult.append(_getNotes(nOffset, nSize, bIsBigEndian));
+        if (nSize > 0) {
+            listResult.append(_getNotes(nOffset, nSize, bIsBigEndian));
+        }
     }
 
     return listResult;
@@ -2649,12 +2759,13 @@ XELF::NOTE XELF::_readNote(qint64 nOffset, qint64 nSize, bool bIsBigEndian)
 {
     NOTE result = {};
 
-    if (nSize >= 6) {
+    if (nSize >= 12) {
         quint32 nNameLength = read_uint32(nOffset + 0, bIsBigEndian);
         quint32 nDescLength = read_uint32(nOffset + 4, bIsBigEndian);
         quint32 nType = read_uint32(nOffset + 8, bIsBigEndian);
 
-        qint32 nNoteSize = 12 + S_ALIGN_UP(nNameLength, 4) + S_ALIGN_UP(nDescLength, 4);
+        // 64-bit arithmetic: n_namesz / n_descsz near 0xFFFFFFFF must not wrap
+        qint64 nNoteSize = 12 + (((qint64)nNameLength + 3) & ~((qint64)3)) + (((qint64)nDescLength + 3) & ~((qint64)3));
 
         if (nSize >= nNoteSize) {
             result.nOffset = nOffset;
@@ -2665,8 +2776,8 @@ XELF::NOTE XELF::_readNote(qint64 nOffset, qint64 nSize, bool bIsBigEndian)
                 result.sName = read_ansiString(nOffset + 12, nNameLength - 1);
             }
 
-            result.nDataOffset = nOffset + 12 + S_ALIGN_UP(nNameLength, 4);
-            result.nDataSize = qMax((nOffset + nSize) - result.nDataOffset, (qint64)0);
+            result.nDataOffset = nOffset + 12 + (((qint64)nNameLength + 3) & ~((qint64)3));
+            result.nDataSize = nDescLength;
         }
     }
 
@@ -2819,7 +2930,9 @@ QList<XELF::TAG_STRUCT> XELF::_getTagStructs(qint64 nOffset, qint64 nSize, bool 
 {
     QList<TAG_STRUCT> listResult;
 
-    while (nSize > 0) {
+    qint64 nEntrySize = bIs64 ? 16 : 8;
+
+    while (nSize >= nEntrySize) {
         TAG_STRUCT tagStruct = {};
         tagStruct.nOffset = nOffset;
 
@@ -3842,7 +3955,7 @@ XBinary::FILEFORMATINFO XELF::getFileFormatInfo(PDSTRUCT *pPdStruct)
                 result.osName = OSNAME_ANDROID;
                 NOTE note = getNote(&listNotes, "Android");
 
-                if (note.nSize >= 4) {
+                if (note.nDataSize >= 4) {
                     quint32 nSDKVersion = read_uint32(note.nDataOffset);
                     result.sOsVersion = XBinary::getAndroidVersionFromApi(nSDKVersion);  // TODO
                 }
@@ -3852,7 +3965,7 @@ XBinary::FILEFORMATINFO XELF::getFileFormatInfo(PDSTRUCT *pPdStruct)
             }
         }
 
-        if (isNotePresent(&listNotes, 1, "GNU")) {
+        if (isNotePresent(&listNotes, 1, "GNU") && (getNote(&listNotes, 1, "GNU").nDataSize >= 16)) {
             NOTE note = getNote(&listNotes, 1, "GNU");
 
             quint32 nOS = read_uint32(note.nDataOffset, result.endian == ENDIAN_BIG);
@@ -4190,13 +4303,13 @@ QList<XBinary::DATASET> XELF::getDatasetsFromTagStructs(XBinary::_MEMORY_MAP *pM
         listResult.append(dataset);
     }
 
-    if (listRunPath.count()) {
+    if (listRunPath.count() && listStrTab.count() && listStrSize.count()) {
         XADDR nAddress = listStrTab.at(0).nValue;
         qint64 nOffset = addressToOffset(pMemoryMap, nAddress);
         qint64 nRunPath = listRunPath.at(0).nValue;
         qint64 nSize = listStrSize.at(0).nValue;
 
-        if (nRunPath < nSize) {
+        if ((nRunPath >= 0) && (nRunPath < nSize)) {
             DATASET dataset = {};
 
             dataset.nAddress = nAddress + nRunPath;
@@ -4235,7 +4348,9 @@ QList<XELF_DEF::Elf32_Sym> XELF::getElf32_SymList(qint64 nOffset, qint64 nSize)
 
     bool bIsBigEndian = isBigEndian();
 
-    while (nSize > 0) {
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    while (nSize >= (qint64)sizeof(XELF_DEF::Elf32_Sym)) {
         XELF_DEF::Elf32_Sym record = _readElf32_Sym(nOffset, bIsBigEndian);
 
         listResult.append(record);
@@ -4253,7 +4368,9 @@ QList<XELF_DEF::Elf64_Sym> XELF::getElf64_SymList(qint64 nOffset, qint64 nSize)
 
     bool bIsBigEndian = isBigEndian();
 
-    while (nSize > 0) {
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    while (nSize >= (qint64)sizeof(XELF_DEF::Elf64_Sym)) {
         XELF_DEF::Elf64_Sym record = _readElf64_Sym(nOffset, bIsBigEndian);
 
         listResult.append(record);
@@ -4272,7 +4389,11 @@ QList<XELF_DEF::Elf_Sym> XELF::getElf_SymList(qint64 nOffset, qint64 nSize)
     bool bIsBigEndian = isBigEndian();
     bool bIs64 = is64();
 
-    while (nSize > 0) {
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    qint64 nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+
+    while (nSize >= nEntrySize) {
         XELF_DEF::Elf_Sym record = {};
 
         if (bIs64) {
@@ -4417,34 +4538,33 @@ qint64 XELF::getSymTableSize(qint64 nOffset)
     bool bIsBigEndian = isBigEndian();
     bool bIs64 = is64();
 
-    if (bIs64) {
-        nResult += sizeof(XELF_DEF::Elf64_Sym);
-        nOffset += sizeof(XELF_DEF::Elf64_Sym);
+    // The first (null) entry is always counted; the scan stops at the end of the device
+    qint64 nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+    qint64 nTotalSize = getSize();
 
-        while (true) {
+    nResult += nEntrySize;
+    nOffset += nEntrySize;
+
+    while ((nOffset >= 0) && (nOffset + nEntrySize <= nTotalSize)) {
+        quint8 nInfo = 0;
+        quint8 nOther = 0;
+
+        if (bIs64) {
             XELF_DEF::Elf64_Sym record = _readElf64_Sym(nOffset, bIsBigEndian);
-
-            if ((!record.st_info) || (record.st_other)) {
-                break;
-            }
-
-            nResult += sizeof(XELF_DEF::Elf64_Sym);
-            nOffset += sizeof(XELF_DEF::Elf64_Sym);
-        }
-    } else {
-        nResult += sizeof(XELF_DEF::Elf32_Sym);
-        nOffset += sizeof(XELF_DEF::Elf32_Sym);
-
-        while (true) {
+            nInfo = record.st_info;
+            nOther = record.st_other;
+        } else {
             XELF_DEF::Elf32_Sym record = _readElf32_Sym(nOffset, bIsBigEndian);
-
-            if ((!record.st_info) || (record.st_other)) {
-                break;
-            }
-
-            nResult += sizeof(XELF_DEF::Elf32_Sym);
-            nOffset += sizeof(XELF_DEF::Elf32_Sym);
+            nInfo = record.st_info;
+            nOther = record.st_other;
         }
+
+        if ((!nInfo) || (nOther)) {
+            break;
+        }
+
+        nResult += nEntrySize;
+        nOffset += nEntrySize;
     }
 
     return nResult;
@@ -4462,34 +4582,33 @@ qint32 XELF::getNumberOfSymbols(qint64 nOffset, bool bIsBigEndian, bool bIs64, P
 {
     qint32 nResult = 0;
 
-    if (bIs64) {
-        nResult += sizeof(XELF_DEF::Elf64_Sym);
-        nOffset += sizeof(XELF_DEF::Elf64_Sym);
+    // The first (null) entry counts as one symbol; the scan stops at the end of the device
+    qint64 nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+    qint64 nTotalSize = getSize();
 
-        while (XBinary::isPdStructNotCanceled(pPdStruct)) {
+    nResult++;
+    nOffset += nEntrySize;
+
+    while (XBinary::isPdStructNotCanceled(pPdStruct) && (nOffset >= 0) && (nOffset + nEntrySize <= nTotalSize) && (nResult < 0x7FFFFFFF)) {
+        quint8 nInfo = 0;
+        quint8 nOther = 0;
+
+        if (bIs64) {
             XELF_DEF::Elf64_Sym record = _readElf64_Sym(nOffset, bIsBigEndian);
-
-            if ((!record.st_info) || (record.st_other)) {
-                break;
-            }
-
-            nResult++;
-            nOffset += sizeof(XELF_DEF::Elf64_Sym);
-        }
-    } else {
-        nResult += sizeof(XELF_DEF::Elf32_Sym);
-        nOffset += sizeof(XELF_DEF::Elf32_Sym);
-
-        while (XBinary::isPdStructNotCanceled(pPdStruct)) {
+            nInfo = record.st_info;
+            nOther = record.st_other;
+        } else {
             XELF_DEF::Elf32_Sym record = _readElf32_Sym(nOffset, bIsBigEndian);
-
-            if ((!record.st_info) || (record.st_other)) {
-                break;
-            }
-
-            nResult++;
-            nOffset += sizeof(XELF_DEF::Elf32_Sym);
+            nInfo = record.st_info;
+            nOther = record.st_other;
         }
+
+        if ((!nInfo) || (nOther)) {
+            break;
+        }
+
+        nResult++;
+        nOffset += nEntrySize;
     }
 
     return nResult;
@@ -4543,7 +4662,9 @@ QList<XELF_DEF::Elf32_Rel> XELF::getElf32_RelList(qint64 nOffset, qint64 nSize)
 
     bool bIsBigEndian = isBigEndian();
 
-    while (nSize > 0) {
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    while (nSize >= (qint64)sizeof(XELF_DEF::Elf32_Rel)) {
         XELF_DEF::Elf32_Rel record = _readElf32_Rel(nOffset, bIsBigEndian);
 
         listResult.append(record);
@@ -4561,7 +4682,9 @@ QList<XELF_DEF::Elf64_Rel> XELF::getElf64_RelList(qint64 nOffset, qint64 nSize)
 
     bool bIsBigEndian = isBigEndian();
 
-    while (nSize > 0) {
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    while (nSize >= (qint64)sizeof(XELF_DEF::Elf64_Rel)) {
         XELF_DEF::Elf64_Rel record = _readElf64_Rel(nOffset, bIsBigEndian);
 
         listResult.append(record);
@@ -4579,7 +4702,9 @@ QList<XELF_DEF::Elf32_Rela> XELF::getElf32_RelaList(qint64 nOffset, qint64 nSize
 
     bool bIsBigEndian = isBigEndian();
 
-    while (nSize > 0) {
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    while (nSize >= (qint64)sizeof(XELF_DEF::Elf32_Rela)) {
         XELF_DEF::Elf32_Rela record = _readElf32_Rela(nOffset, bIsBigEndian);
 
         listResult.append(record);
@@ -4597,7 +4722,9 @@ QList<XELF_DEF::Elf64_Rela> XELF::getElf64_RelaList(qint64 nOffset, qint64 nSize
 
     bool bIsBigEndian = isBigEndian();
 
-    while (nSize > 0) {
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    while (nSize >= (qint64)sizeof(XELF_DEF::Elf64_Rela)) {
         XELF_DEF::Elf64_Rela record = _readElf64_Rela(nOffset, bIsBigEndian);
 
         listResult.append(record);
@@ -5654,4 +5781,2671 @@ QList<XBinary::XFHEADER> XELF::getXFHeaders(const XFSTRUCT &xfStruct, PDSTRUCT *
     }
 
     return listResult;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Notes, relocations, symbols with versions and dynamic records (typed iterators)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// clang-format off
+XBinary::XIDSTRING _TABLE_XELF_NoteTypes_GNU[] = {
+    {1, "GNU_ABI_TAG"},
+    {2, "GNU_HWCAP"},
+    {3, "GNU_BUILD_ID"},
+    {4, "GNU_GOLD_VERSION"},
+    {5, "GNU_PROPERTY_TYPE_0"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_NoteTypes_Core[] = {
+    {1,          "PRSTATUS"},
+    {2,          "PRFPREG"},
+    {3,          "PRPSINFO"},
+    {4,          "TASKSTRUCT"},
+    {6,          "AUXV"},
+    {0x200,      "386_TLS"},
+    {0x202,      "X86_XSTATE"},
+    {0x53494749, "SIGINFO"},
+    {0x46494c45, "FILE"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_GnuPropertyTypes[] = {
+    {1,          "STACK_SIZE"},
+    {2,          "NO_COPY_ON_PROTECTED"},
+    {0xc0000000, "AARCH64_FEATURE_1_AND"},
+    {0xc0000002, "X86_FEATURE_1_AND"},
+    {0xc0008002, "X86_ISA_1_NEEDED"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_DynamicTags_Ext[] = {
+    {0,          "NULL"},
+    {1,          "NEEDED"},
+    {2,          "PLTRELSZ"},
+    {3,          "PLTGOT"},
+    {4,          "HASH"},
+    {5,          "STRTAB"},
+    {6,          "SYMTAB"},
+    {7,          "RELA"},
+    {8,          "RELASZ"},
+    {9,          "RELAENT"},
+    {10,         "STRSZ"},
+    {11,         "SYMENT"},
+    {12,         "INIT"},
+    {13,         "FINI"},
+    {14,         "SONAME"},
+    {15,         "RPATH"},
+    {16,         "SYMBOLIC"},
+    {17,         "REL"},
+    {18,         "RELSZ"},
+    {19,         "RELENT"},
+    {20,         "PLTREL"},
+    {21,         "DEBUG"},
+    {22,         "TEXTREL"},
+    {23,         "JMPREL"},
+    {24,         "BIND_NOW"},
+    {25,         "INIT_ARRAY"},
+    {26,         "FINI_ARRAY"},
+    {27,         "INIT_ARRAYSZ"},
+    {28,         "FINI_ARRAYSZ"},
+    {29,         "RUNPATH"},
+    {30,         "FLAGS"},
+    {32,         "PREINIT_ARRAY"},
+    {33,         "PREINIT_ARRAYSZ"},
+    {34,         "SYMTAB_SHNDX"},
+    {35,         "RELRSZ"},
+    {36,         "RELR"},
+    {37,         "RELRENT"},
+    {0x6000000f, "ANDROID_REL"},
+    {0x60000010, "ANDROID_RELSZ"},
+    {0x60000011, "ANDROID_RELA"},
+    {0x60000012, "ANDROID_RELASZ"},
+    {0x6fffe000, "ANDROID_RELR"},
+    {0x6fffe001, "ANDROID_RELRSZ"},
+    {0x6fffe003, "ANDROID_RELRENT"},
+    {0x6ffffdf5, "GNU_PRELINKED"},
+    {0x6ffffdf6, "GNU_CONFLICTSZ"},
+    {0x6ffffdf7, "GNU_LIBLISTSZ"},
+    {0x6ffffdf8, "CHECKSUM"},
+    {0x6ffffdf9, "PLTPADSZ"},
+    {0x6ffffdfa, "MOVEENT"},
+    {0x6ffffdfb, "MOVESZ"},
+    {0x6ffffdfc, "FEATURE"},
+    {0x6ffffdfd, "POSFLAG_1"},
+    {0x6ffffdfe, "SYMINSZ"},
+    {0x6ffffdff, "SYMINENT"},
+    {0x6ffffef5, "GNU_HASH"},
+    {0x6ffffef6, "TLSDESC_PLT"},
+    {0x6ffffef7, "TLSDESC_GOT"},
+    {0x6ffffef8, "GNU_CONFLICT"},
+    {0x6ffffef9, "GNU_LIBLIST"},
+    {0x6ffffefa, "CONFIG"},
+    {0x6ffffefb, "DEPAUDIT"},
+    {0x6ffffefc, "AUDIT"},
+    {0x6ffffefd, "PLTPAD"},
+    {0x6ffffefe, "MOVETAB"},
+    {0x6ffffeff, "SYMINFO"},
+    {0x6ffffff0, "VERSYM"},
+    {0x6ffffff9, "RELACOUNT"},
+    {0x6ffffffa, "RELCOUNT"},
+    {0x6ffffffb, "FLAGS_1"},
+    {0x6ffffffc, "VERDEF"},
+    {0x6ffffffd, "VERDEFNUM"},
+    {0x6ffffffe, "VERNEED"},
+    {0x6fffffff, "VERNEEDNUM"},
+    {0x7ffffffd, "AUXILIARY"},
+    {0x7ffffffe, "USED"},
+    {0x7fffffff, "FILTER"},
+};
+
+// Checked before _TABLE_XELF_DynamicTags_MIPS (which names 0x70000035 MIPS_RLD_VERSION)
+XBinary::XIDSTRING _TABLE_XELF_DynamicTags_Ext_MIPS[] = {
+    {0x70000035, "MIPS_RLD_MAP_REL"},
+    {0x70000036, "MIPS_XHASH"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_DynamicTags_Ext_AARCH64[] = {
+    {0x70000001, "AARCH64_BTI_PLT"},
+    {0x70000003, "AARCH64_PAC_PLT"},
+    {0x70000005, "AARCH64_VARIANT_PCS"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_DynamicTags_Ext_PPC[] = {
+    {0x70000000, "PPC_GOT"},
+    {0x70000001, "PPC_OPT"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_DynamicTags_Ext_PPC64[] = {
+    {0x70000000, "PPC64_GLINK"},
+    {0x70000001, "PPC64_OPD"},
+    {0x70000002, "PPC64_OPDSZ"},
+    {0x70000003, "PPC64_OPT"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_DynamicTags_Ext_RISCV[] = {
+    {0x70000001, "RISCV_VARIANT_CC"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_386_Full[] = {
+    {0,  "386_NONE"},
+    {1,  "386_32"},
+    {2,  "386_PC32"},
+    {3,  "386_GOT32"},
+    {4,  "386_PLT32"},
+    {5,  "386_COPY"},
+    {6,  "386_GLOB_DAT"},
+    {7,  "386_JUMP_SLOT"},
+    {8,  "386_RELATIVE"},
+    {9,  "386_GOTOFF"},
+    {10, "386_GOTPC"},
+    {11, "386_32PLT"},
+    {14, "386_TLS_TPOFF"},
+    {15, "386_TLS_IE"},
+    {16, "386_TLS_GOTIE"},
+    {17, "386_TLS_LE"},
+    {18, "386_TLS_GD"},
+    {19, "386_TLS_LDM"},
+    {20, "386_16"},
+    {21, "386_PC16"},
+    {22, "386_8"},
+    {23, "386_PC8"},
+    {24, "386_TLS_GD_32"},
+    {25, "386_TLS_GD_PUSH"},
+    {26, "386_TLS_GD_CALL"},
+    {27, "386_TLS_GD_POP"},
+    {28, "386_TLS_LDM_32"},
+    {29, "386_TLS_LDM_PUSH"},
+    {30, "386_TLS_LDM_CALL"},
+    {31, "386_TLS_LDM_POP"},
+    {32, "386_TLS_LDO_32"},
+    {33, "386_TLS_IE_32"},
+    {34, "386_TLS_LE_32"},
+    {35, "386_TLS_DTPMOD32"},
+    {36, "386_TLS_DTPOFF32"},
+    {37, "386_TLS_TPOFF32"},
+    {38, "386_SIZE32"},
+    {39, "386_TLS_GOTDESC"},
+    {40, "386_TLS_DESC_CALL"},
+    {41, "386_TLS_DESC"},
+    {42, "386_IRELATIVE"},
+    {43, "386_GOT32X"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_X86_64_Full[] = {
+    {0,  "X86_64_NONE"},
+    {1,  "X86_64_64"},
+    {2,  "X86_64_PC32"},
+    {3,  "X86_64_GOT32"},
+    {4,  "X86_64_PLT32"},
+    {5,  "X86_64_COPY"},
+    {6,  "X86_64_GLOB_DAT"},
+    {7,  "X86_64_JUMP_SLOT"},
+    {8,  "X86_64_RELATIVE"},
+    {9,  "X86_64_GOTPCREL"},
+    {10, "X86_64_32"},
+    {11, "X86_64_32S"},
+    {12, "X86_64_16"},
+    {13, "X86_64_PC16"},
+    {14, "X86_64_8"},
+    {15, "X86_64_PC8"},
+    {16, "X86_64_DTPMOD64"},
+    {17, "X86_64_DTPOFF64"},
+    {18, "X86_64_TPOFF64"},
+    {19, "X86_64_TLSGD"},
+    {20, "X86_64_TLSLD"},
+    {21, "X86_64_DTPOFF32"},
+    {22, "X86_64_GOTTPOFF"},
+    {23, "X86_64_TPOFF32"},
+    {24, "X86_64_PC64"},
+    {25, "X86_64_GOTOFF64"},
+    {26, "X86_64_GOTPC32"},
+    {27, "X86_64_GOT64"},
+    {28, "X86_64_GOTPCREL64"},
+    {29, "X86_64_GOTPC64"},
+    {30, "X86_64_GOTPLT64"},
+    {31, "X86_64_PLTOFF64"},
+    {32, "X86_64_SIZE32"},
+    {33, "X86_64_SIZE64"},
+    {34, "X86_64_GOTPC32_TLSDESC"},
+    {35, "X86_64_TLSDESC_CALL"},
+    {36, "X86_64_TLSDESC"},
+    {37, "X86_64_IRELATIVE"},
+    {38, "X86_64_RELATIVE64"},
+    {41, "X86_64_GOTPCRELX"},
+    {42, "X86_64_REX_GOTPCRELX"},
+    {43, "X86_64_CODE_4_GOTPCRELX"},
+    {44, "X86_64_CODE_4_GOTTPOFF"},
+    {45, "X86_64_CODE_4_GOTPC32_TLSDESC"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_ARM[] = {
+    {0,   "ARM_NONE"},
+    {1,   "ARM_PC24"},
+    {2,   "ARM_ABS32"},
+    {3,   "ARM_REL32"},
+    {4,   "ARM_LDR_PC_G0"},
+    {5,   "ARM_ABS16"},
+    {6,   "ARM_ABS12"},
+    {7,   "ARM_THM_ABS5"},
+    {8,   "ARM_ABS8"},
+    {9,   "ARM_SBREL32"},
+    {10,  "ARM_THM_CALL"},
+    {11,  "ARM_THM_PC8"},
+    {12,  "ARM_BREL_ADJ"},
+    {13,  "ARM_TLS_DESC"},
+    {14,  "ARM_THM_SWI8"},
+    {15,  "ARM_XPC25"},
+    {16,  "ARM_THM_XPC22"},
+    {17,  "ARM_TLS_DTPMOD32"},
+    {18,  "ARM_TLS_DTPOFF32"},
+    {19,  "ARM_TLS_TPOFF32"},
+    {20,  "ARM_COPY"},
+    {21,  "ARM_GLOB_DAT"},
+    {22,  "ARM_JUMP_SLOT"},
+    {23,  "ARM_RELATIVE"},
+    {24,  "ARM_GOTOFF32"},
+    {25,  "ARM_BASE_PREL"},
+    {26,  "ARM_GOT_BREL"},
+    {27,  "ARM_PLT32"},
+    {28,  "ARM_CALL"},
+    {29,  "ARM_JUMP24"},
+    {30,  "ARM_THM_JUMP24"},
+    {31,  "ARM_BASE_ABS"},
+    {32,  "ARM_ALU_PCREL_7_0"},
+    {33,  "ARM_ALU_PCREL_15_8"},
+    {34,  "ARM_ALU_PCREL_23_15"},
+    {35,  "ARM_LDR_SBREL_11_0_NC"},
+    {36,  "ARM_ALU_SBREL_19_12_NC"},
+    {37,  "ARM_ALU_SBREL_27_20_CK"},
+    {38,  "ARM_TARGET1"},
+    {39,  "ARM_SBREL31"},
+    {40,  "ARM_V4BX"},
+    {41,  "ARM_TARGET2"},
+    {42,  "ARM_PREL31"},
+    {43,  "ARM_MOVW_ABS_NC"},
+    {44,  "ARM_MOVT_ABS"},
+    {45,  "ARM_MOVW_PREL_NC"},
+    {46,  "ARM_MOVT_PREL"},
+    {47,  "ARM_THM_MOVW_ABS_NC"},
+    {48,  "ARM_THM_MOVT_ABS"},
+    {49,  "ARM_THM_MOVW_PREL_NC"},
+    {50,  "ARM_THM_MOVT_PREL"},
+    {51,  "ARM_THM_JUMP19"},
+    {52,  "ARM_THM_JUMP6"},
+    {53,  "ARM_THM_ALU_PREL_11_0"},
+    {54,  "ARM_THM_PC12"},
+    {55,  "ARM_ABS32_NOI"},
+    {56,  "ARM_REL32_NOI"},
+    {57,  "ARM_ALU_PC_G0_NC"},
+    {58,  "ARM_ALU_PC_G0"},
+    {59,  "ARM_ALU_PC_G1_NC"},
+    {60,  "ARM_ALU_PC_G1"},
+    {61,  "ARM_ALU_PC_G2"},
+    {62,  "ARM_LDR_PC_G1"},
+    {63,  "ARM_LDR_PC_G2"},
+    {64,  "ARM_LDRS_PC_G0"},
+    {65,  "ARM_LDRS_PC_G1"},
+    {66,  "ARM_LDRS_PC_G2"},
+    {67,  "ARM_LDC_PC_G0"},
+    {68,  "ARM_LDC_PC_G1"},
+    {69,  "ARM_LDC_PC_G2"},
+    {70,  "ARM_ALU_SB_G0_NC"},
+    {71,  "ARM_ALU_SB_G0"},
+    {72,  "ARM_ALU_SB_G1_NC"},
+    {73,  "ARM_ALU_SB_G1"},
+    {74,  "ARM_ALU_SB_G2"},
+    {75,  "ARM_LDR_SB_G0"},
+    {76,  "ARM_LDR_SB_G1"},
+    {77,  "ARM_LDR_SB_G2"},
+    {78,  "ARM_LDRS_SB_G0"},
+    {79,  "ARM_LDRS_SB_G1"},
+    {80,  "ARM_LDRS_SB_G2"},
+    {81,  "ARM_LDC_SB_G0"},
+    {82,  "ARM_LDC_SB_G1"},
+    {83,  "ARM_LDC_SB_G2"},
+    {84,  "ARM_MOVW_BREL_NC"},
+    {85,  "ARM_MOVT_BREL"},
+    {86,  "ARM_MOVW_BREL"},
+    {87,  "ARM_THM_MOVW_BREL_NC"},
+    {88,  "ARM_THM_MOVT_BREL"},
+    {89,  "ARM_THM_MOVW_BREL"},
+    {90,  "ARM_TLS_GOTDESC"},
+    {91,  "ARM_TLS_CALL"},
+    {92,  "ARM_TLS_DESCSEQ"},
+    {93,  "ARM_THM_TLS_CALL"},
+    {94,  "ARM_PLT32_ABS"},
+    {95,  "ARM_GOT_ABS"},
+    {96,  "ARM_GOT_PREL"},
+    {97,  "ARM_GOT_BREL12"},
+    {98,  "ARM_GOTOFF12"},
+    {99,  "ARM_GOTRELAX"},
+    {100, "ARM_GNU_VTENTRY"},
+    {101, "ARM_GNU_VTINHERIT"},
+    {102, "ARM_THM_JUMP11"},
+    {103, "ARM_THM_JUMP8"},
+    {104, "ARM_TLS_GD32"},
+    {105, "ARM_TLS_LDM32"},
+    {106, "ARM_TLS_LDO32"},
+    {107, "ARM_TLS_IE32"},
+    {108, "ARM_TLS_LE32"},
+    {109, "ARM_TLS_LDO12"},
+    {110, "ARM_TLS_LE12"},
+    {111, "ARM_TLS_IE12GP"},
+    {129, "ARM_THM_TLS_DESCSEQ16"},
+    {130, "ARM_THM_TLS_DESCSEQ32"},
+    {160, "ARM_IRELATIVE"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_AARCH64[] = {
+    {0,    "AARCH64_NONE"},
+    {257,  "AARCH64_ABS64"},
+    {258,  "AARCH64_ABS32"},
+    {259,  "AARCH64_ABS16"},
+    {260,  "AARCH64_PREL64"},
+    {261,  "AARCH64_PREL32"},
+    {262,  "AARCH64_PREL16"},
+    {263,  "AARCH64_MOVW_UABS_G0"},
+    {264,  "AARCH64_MOVW_UABS_G0_NC"},
+    {265,  "AARCH64_MOVW_UABS_G1"},
+    {266,  "AARCH64_MOVW_UABS_G1_NC"},
+    {267,  "AARCH64_MOVW_UABS_G2"},
+    {268,  "AARCH64_MOVW_UABS_G2_NC"},
+    {269,  "AARCH64_MOVW_UABS_G3"},
+    {270,  "AARCH64_MOVW_SABS_G0"},
+    {271,  "AARCH64_MOVW_SABS_G1"},
+    {272,  "AARCH64_MOVW_SABS_G2"},
+    {273,  "AARCH64_LD_PREL_LO19"},
+    {274,  "AARCH64_ADR_PREL_LO21"},
+    {275,  "AARCH64_ADR_PREL_PG_HI21"},
+    {276,  "AARCH64_ADR_PREL_PG_HI21_NC"},
+    {277,  "AARCH64_ADD_ABS_LO12_NC"},
+    {278,  "AARCH64_LDST8_ABS_LO12_NC"},
+    {279,  "AARCH64_TSTBR14"},
+    {280,  "AARCH64_CONDBR19"},
+    {282,  "AARCH64_JUMP26"},
+    {283,  "AARCH64_CALL26"},
+    {284,  "AARCH64_LDST16_ABS_LO12_NC"},
+    {285,  "AARCH64_LDST32_ABS_LO12_NC"},
+    {286,  "AARCH64_LDST64_ABS_LO12_NC"},
+    {287,  "AARCH64_MOVW_PREL_G0"},
+    {288,  "AARCH64_MOVW_PREL_G0_NC"},
+    {289,  "AARCH64_MOVW_PREL_G1"},
+    {290,  "AARCH64_MOVW_PREL_G1_NC"},
+    {291,  "AARCH64_MOVW_PREL_G2"},
+    {292,  "AARCH64_MOVW_PREL_G2_NC"},
+    {293,  "AARCH64_MOVW_PREL_G3"},
+    {299,  "AARCH64_LDST128_ABS_LO12_NC"},
+    {300,  "AARCH64_MOVW_GOTOFF_G0"},
+    {301,  "AARCH64_MOVW_GOTOFF_G0_NC"},
+    {302,  "AARCH64_MOVW_GOTOFF_G1"},
+    {303,  "AARCH64_MOVW_GOTOFF_G1_NC"},
+    {304,  "AARCH64_MOVW_GOTOFF_G2"},
+    {305,  "AARCH64_MOVW_GOTOFF_G2_NC"},
+    {306,  "AARCH64_MOVW_GOTOFF_G3"},
+    {307,  "AARCH64_GOTREL64"},
+    {308,  "AARCH64_GOTREL32"},
+    {309,  "AARCH64_GOT_LD_PREL19"},
+    {310,  "AARCH64_LD64_GOTOFF_LO15"},
+    {311,  "AARCH64_ADR_GOT_PAGE"},
+    {312,  "AARCH64_LD64_GOT_LO12_NC"},
+    {313,  "AARCH64_LD64_GOTPAGE_LO15"},
+    {512,  "AARCH64_TLSGD_ADR_PREL21"},
+    {513,  "AARCH64_TLSGD_ADR_PAGE21"},
+    {514,  "AARCH64_TLSGD_ADD_LO12_NC"},
+    {515,  "AARCH64_TLSGD_MOVW_G1"},
+    {516,  "AARCH64_TLSGD_MOVW_G0_NC"},
+    {517,  "AARCH64_TLSLD_ADR_PREL21"},
+    {518,  "AARCH64_TLSLD_ADR_PAGE21"},
+    {519,  "AARCH64_TLSLD_ADD_LO12_NC"},
+    {539,  "AARCH64_TLSIE_MOVW_GOTTPREL_G1"},
+    {540,  "AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC"},
+    {541,  "AARCH64_TLSIE_ADR_GOTTPREL_PAGE21"},
+    {542,  "AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC"},
+    {543,  "AARCH64_TLSIE_LD_GOTTPREL_PREL19"},
+    {544,  "AARCH64_TLSLE_MOVW_TPREL_G2"},
+    {545,  "AARCH64_TLSLE_MOVW_TPREL_G1"},
+    {546,  "AARCH64_TLSLE_MOVW_TPREL_G1_NC"},
+    {547,  "AARCH64_TLSLE_MOVW_TPREL_G0"},
+    {548,  "AARCH64_TLSLE_MOVW_TPREL_G0_NC"},
+    {549,  "AARCH64_TLSLE_ADD_TPREL_HI12"},
+    {550,  "AARCH64_TLSLE_ADD_TPREL_LO12"},
+    {551,  "AARCH64_TLSLE_ADD_TPREL_LO12_NC"},
+    {560,  "AARCH64_TLSDESC_LD_PREL19"},
+    {561,  "AARCH64_TLSDESC_ADR_PREL21"},
+    {562,  "AARCH64_TLSDESC_ADR_PAGE21"},
+    {563,  "AARCH64_TLSDESC_LD64_LO12"},
+    {564,  "AARCH64_TLSDESC_ADD_LO12"},
+    {565,  "AARCH64_TLSDESC_OFF_G1"},
+    {566,  "AARCH64_TLSDESC_OFF_G0_NC"},
+    {567,  "AARCH64_TLSDESC_LDR"},
+    {568,  "AARCH64_TLSDESC_ADD"},
+    {569,  "AARCH64_TLSDESC_CALL"},
+    {1024, "AARCH64_COPY"},
+    {1025, "AARCH64_GLOB_DAT"},
+    {1026, "AARCH64_JUMP_SLOT"},
+    {1027, "AARCH64_RELATIVE"},
+    {1028, "AARCH64_TLS_DTPMOD"},
+    {1029, "AARCH64_TLS_DTPREL"},
+    {1030, "AARCH64_TLS_TPREL"},
+    {1031, "AARCH64_TLSDESC"},
+    {1032, "AARCH64_IRELATIVE"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_RISCV[] = {
+    {0,  "RISCV_NONE"},
+    {1,  "RISCV_32"},
+    {2,  "RISCV_64"},
+    {3,  "RISCV_RELATIVE"},
+    {4,  "RISCV_COPY"},
+    {5,  "RISCV_JUMP_SLOT"},
+    {6,  "RISCV_TLS_DTPMOD32"},
+    {7,  "RISCV_TLS_DTPMOD64"},
+    {8,  "RISCV_TLS_DTPREL32"},
+    {9,  "RISCV_TLS_DTPREL64"},
+    {10, "RISCV_TLS_TPREL32"},
+    {11, "RISCV_TLS_TPREL64"},
+    {12, "RISCV_TLSDESC"},
+    {16, "RISCV_BRANCH"},
+    {17, "RISCV_JAL"},
+    {18, "RISCV_CALL"},
+    {19, "RISCV_CALL_PLT"},
+    {20, "RISCV_GOT_HI20"},
+    {21, "RISCV_TLS_GOT_HI20"},
+    {22, "RISCV_TLS_GD_HI20"},
+    {23, "RISCV_PCREL_HI20"},
+    {24, "RISCV_PCREL_LO12_I"},
+    {25, "RISCV_PCREL_LO12_S"},
+    {26, "RISCV_HI20"},
+    {27, "RISCV_LO12_I"},
+    {28, "RISCV_LO12_S"},
+    {29, "RISCV_TPREL_HI20"},
+    {30, "RISCV_TPREL_LO12_I"},
+    {31, "RISCV_TPREL_LO12_S"},
+    {32, "RISCV_TPREL_ADD"},
+    {33, "RISCV_ADD8"},
+    {34, "RISCV_ADD16"},
+    {35, "RISCV_ADD32"},
+    {36, "RISCV_ADD64"},
+    {37, "RISCV_SUB8"},
+    {38, "RISCV_SUB16"},
+    {39, "RISCV_SUB32"},
+    {40, "RISCV_SUB64"},
+    {41, "RISCV_GOT32_PCREL"},
+    {43, "RISCV_ALIGN"},
+    {44, "RISCV_RVC_BRANCH"},
+    {45, "RISCV_RVC_JUMP"},
+    {51, "RISCV_RELAX"},
+    {52, "RISCV_SUB6"},
+    {53, "RISCV_SET6"},
+    {54, "RISCV_SET8"},
+    {55, "RISCV_SET16"},
+    {56, "RISCV_SET32"},
+    {57, "RISCV_32_PCREL"},
+    {58, "RISCV_IRELATIVE"},
+    {59, "RISCV_PLT32"},
+    {60, "RISCV_SET_ULEB128"},
+    {61, "RISCV_SUB_ULEB128"},
+    {62, "RISCV_TLSDESC_HI20"},
+    {63, "RISCV_TLSDESC_LOAD_LO12"},
+    {64, "RISCV_TLSDESC_ADD_LO12"},
+    {65, "RISCV_TLSDESC_CALL"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_PPC[] = {
+    {0,   "PPC_NONE"},
+    {1,   "PPC_ADDR32"},
+    {2,   "PPC_ADDR24"},
+    {3,   "PPC_ADDR16"},
+    {4,   "PPC_ADDR16_LO"},
+    {5,   "PPC_ADDR16_HI"},
+    {6,   "PPC_ADDR16_HA"},
+    {7,   "PPC_ADDR14"},
+    {8,   "PPC_ADDR14_BRTAKEN"},
+    {9,   "PPC_ADDR14_BRNTAKEN"},
+    {10,  "PPC_REL24"},
+    {11,  "PPC_REL14"},
+    {12,  "PPC_REL14_BRTAKEN"},
+    {13,  "PPC_REL14_BRNTAKEN"},
+    {14,  "PPC_GOT16"},
+    {15,  "PPC_GOT16_LO"},
+    {16,  "PPC_GOT16_HI"},
+    {17,  "PPC_GOT16_HA"},
+    {18,  "PPC_PLTREL24"},
+    {19,  "PPC_COPY"},
+    {20,  "PPC_GLOB_DAT"},
+    {21,  "PPC_JMP_SLOT"},
+    {22,  "PPC_RELATIVE"},
+    {23,  "PPC_LOCAL24PC"},
+    {24,  "PPC_UADDR32"},
+    {25,  "PPC_UADDR16"},
+    {26,  "PPC_REL32"},
+    {27,  "PPC_PLT32"},
+    {28,  "PPC_PLTREL32"},
+    {29,  "PPC_PLT16_LO"},
+    {30,  "PPC_PLT16_HI"},
+    {31,  "PPC_PLT16_HA"},
+    {32,  "PPC_SDAREL16"},
+    {33,  "PPC_SECTOFF"},
+    {34,  "PPC_SECTOFF_LO"},
+    {35,  "PPC_SECTOFF_HI"},
+    {36,  "PPC_SECTOFF_HA"},
+    {67,  "PPC_TLS"},
+    {68,  "PPC_DTPMOD32"},
+    {69,  "PPC_TPREL16"},
+    {70,  "PPC_TPREL16_LO"},
+    {71,  "PPC_TPREL16_HI"},
+    {72,  "PPC_TPREL16_HA"},
+    {73,  "PPC_TPREL32"},
+    {74,  "PPC_DTPREL16"},
+    {75,  "PPC_DTPREL16_LO"},
+    {76,  "PPC_DTPREL16_HI"},
+    {77,  "PPC_DTPREL16_HA"},
+    {78,  "PPC_DTPREL32"},
+    {248, "PPC_IRELATIVE"},
+    {249, "PPC_REL16"},
+    {250, "PPC_REL16_LO"},
+    {251, "PPC_REL16_HI"},
+    {252, "PPC_REL16_HA"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_PPC64[] = {
+    {0,   "PPC64_NONE"},
+    {1,   "PPC64_ADDR32"},
+    {2,   "PPC64_ADDR24"},
+    {3,   "PPC64_ADDR16"},
+    {4,   "PPC64_ADDR16_LO"},
+    {5,   "PPC64_ADDR16_HI"},
+    {6,   "PPC64_ADDR16_HA"},
+    {7,   "PPC64_ADDR14"},
+    {8,   "PPC64_ADDR14_BRTAKEN"},
+    {9,   "PPC64_ADDR14_BRNTAKEN"},
+    {10,  "PPC64_REL24"},
+    {11,  "PPC64_REL14"},
+    {12,  "PPC64_REL14_BRTAKEN"},
+    {13,  "PPC64_REL14_BRNTAKEN"},
+    {14,  "PPC64_GOT16"},
+    {15,  "PPC64_GOT16_LO"},
+    {16,  "PPC64_GOT16_HI"},
+    {17,  "PPC64_GOT16_HA"},
+    {19,  "PPC64_COPY"},
+    {20,  "PPC64_GLOB_DAT"},
+    {21,  "PPC64_JMP_SLOT"},
+    {22,  "PPC64_RELATIVE"},
+    {24,  "PPC64_UADDR32"},
+    {25,  "PPC64_UADDR16"},
+    {26,  "PPC64_REL32"},
+    {27,  "PPC64_PLT32"},
+    {28,  "PPC64_PLTREL32"},
+    {29,  "PPC64_PLT16_LO"},
+    {30,  "PPC64_PLT16_HI"},
+    {31,  "PPC64_PLT16_HA"},
+    {33,  "PPC64_SECTOFF"},
+    {34,  "PPC64_SECTOFF_LO"},
+    {35,  "PPC64_SECTOFF_HI"},
+    {36,  "PPC64_SECTOFF_HA"},
+    {37,  "PPC64_ADDR30"},
+    {38,  "PPC64_ADDR64"},
+    {39,  "PPC64_ADDR16_HIGHER"},
+    {40,  "PPC64_ADDR16_HIGHERA"},
+    {41,  "PPC64_ADDR16_HIGHEST"},
+    {42,  "PPC64_ADDR16_HIGHESTA"},
+    {43,  "PPC64_UADDR64"},
+    {44,  "PPC64_REL64"},
+    {45,  "PPC64_PLT64"},
+    {46,  "PPC64_PLTREL64"},
+    {47,  "PPC64_TOC16"},
+    {48,  "PPC64_TOC16_LO"},
+    {49,  "PPC64_TOC16_HI"},
+    {50,  "PPC64_TOC16_HA"},
+    {51,  "PPC64_TOC"},
+    {63,  "PPC64_TOC16_DS"},
+    {64,  "PPC64_TOC16_LO_DS"},
+    {67,  "PPC64_TLS"},
+    {68,  "PPC64_DTPMOD64"},
+    {73,  "PPC64_TPREL64"},
+    {78,  "PPC64_DTPREL64"},
+    {248, "PPC64_IRELATIVE"},
+    {249, "PPC64_REL16"},
+    {250, "PPC64_REL16_LO"},
+    {251, "PPC64_REL16_HI"},
+    {252, "PPC64_REL16_HA"},
+};
+
+XBinary::XIDSTRING _TABLE_XELF_RelTypes_MIPS_Ext[] = {
+    {60,  "MIPS_PC21_S2"},
+    {61,  "MIPS_PC26_S2"},
+    {62,  "MIPS_PC18_S3"},
+    {63,  "MIPS_PC19_S2"},
+    {64,  "MIPS_PCHI16"},
+    {65,  "MIPS_PCLO16"},
+    {248, "MIPS_PC32"},
+    {249, "MIPS_EH"},
+    {250, "MIPS_GNU_REL16_S2"},
+    {253, "MIPS_GNU_VTINHERIT"},
+    {254, "MIPS_GNU_VTENTRY"},
+};
+// clang-format on
+
+static qint64 _xelfAlignUp(qint64 nValue, qint64 nAlign)
+{
+    return (nValue + (nAlign - 1)) & ~(nAlign - 1);
+}
+
+static qint64 _xelfTagOffset(XELF *pELF, XBinary::_MEMORY_MAP *pMemoryMap, QList<XELF::TAG_STRUCT> *pListTagStructs, qint64 nTag, bool bIs64)
+{
+    qint64 nResult = -1;
+
+    QList<XELF::TAG_STRUCT> listTags = XELF::_getTagStructs(pListTagStructs, nTag);
+
+    if (listTags.count()) {
+        quint64 nAddress = bIs64 ? (quint64)listTags.at(0).nValue : (quint64)(quint32)listTags.at(0).nValue;
+        nResult = pELF->addressToOffset(pMemoryMap, nAddress);
+    }
+
+    return nResult;
+}
+
+static qint64 _xelfTagValue(QList<XELF::TAG_STRUCT> *pListTagStructs, qint64 nTag, bool bIs64, qint64 nDefault)
+{
+    qint64 nResult = nDefault;
+
+    QList<XELF::TAG_STRUCT> listTags = XELF::_getTagStructs(pListTagStructs, nTag);
+
+    if (listTags.count()) {
+        nResult = bIs64 ? listTags.at(0).nValue : (qint64)(quint32)listTags.at(0).nValue;
+    }
+
+    return nResult;
+}
+
+// Same result as XBinary::getStringFromIndex(nOffset, nSize, nIndex) when pbaTable holds the (offset, size) region
+static QString _xelfStringFromTable(const QByteArray *pbaTable, quint32 nIndex)
+{
+    QString sResult;
+
+    qint64 nTableSize = pbaTable->size();
+
+    if ((qint64)nIndex < nTableSize) {
+        qint64 nMaxSize = qMin(nTableSize - (qint64)nIndex, (qint64)0x10000);
+        const char *pData = pbaTable->constData() + nIndex;
+        qint32 nLen = 0;
+
+        while ((nLen < nMaxSize) && (pData[nLen] != 0)) {
+            nLen++;
+        }
+
+        sResult = QString::fromLatin1(pData, nLen);
+    }
+
+    return sResult;
+}
+
+// Read a string table once (bounded); empty when it does not fit the device
+static QByteArray _xelfReadStringTable(XELF *pELF, qint64 nOffset, qint64 nSize)
+{
+    QByteArray baResult;
+
+    if ((nOffset >= 0) && (nSize > 0) && (nSize <= 0x4000000) && pELF->checkOffsetSize(nOffset, nSize)) {
+        baResult = pELF->read_array(nOffset, nSize);
+    }
+
+    return baResult;
+}
+
+static void _xelfInsertTable(QMap<quint64, QString> *pMap, XBinary::XIDSTRING *pTable, qint32 nCount, const QString &sPrefix)
+{
+    for (qint32 i = 0; i < nCount; i++) {
+        if (sPrefix.isEmpty()) {
+            pMap->insert(pTable[i].nID, pTable[i].sString);
+        } else {
+            pMap->insert(pTable[i].nID, sPrefix + "_" + pTable[i].sString);
+        }
+    }
+}
+
+static QMap<quint64, QString> _xelfRelTypes(quint16 nMachine, const QString &sPrefix)
+{
+    QMap<quint64, QString> mapResult;
+
+    if (nMachine == XELF_DEF::S_EM_386) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_386_Full, sizeof(_TABLE_XELF_RelTypes_386_Full) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if (nMachine == XELF_DEF::S_EM_X86_64) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_X86_64_Full, sizeof(_TABLE_XELF_RelTypes_X86_64_Full) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if (nMachine == XELF_DEF::S_EM_ARM) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_ARM, sizeof(_TABLE_XELF_RelTypes_ARM) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if (nMachine == XELF_DEF::S_EM_AARCH64) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_AARCH64, sizeof(_TABLE_XELF_RelTypes_AARCH64) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if (nMachine == XELF_DEF::S_EM_RISCV) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_RISCV, sizeof(_TABLE_XELF_RelTypes_RISCV) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if (nMachine == XELF_DEF::S_EM_PPC) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_PPC, sizeof(_TABLE_XELF_RelTypes_PPC) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if (nMachine == XELF_DEF::S_EM_PPC64) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_PPC64, sizeof(_TABLE_XELF_RelTypes_PPC64) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if (nMachine == XELF_DEF::S_EM_MIPS) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_MIPS, sizeof(_TABLE_XELF_RelTypes_MIPS) / sizeof(XBinary::XIDSTRING), sPrefix);
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_MIPS_Ext, sizeof(_TABLE_XELF_RelTypes_MIPS_Ext) / sizeof(XBinary::XIDSTRING), sPrefix);
+    } else if ((nMachine == XELF_DEF::S_EM_SPARC) || (nMachine == XELF_DEF::S_EM_SPARC32PLUS) || (nMachine == XELF_DEF::S_EM_SPARCV9)) {
+        _xelfInsertTable(&mapResult, _TABLE_XELF_RelTypes_SPARC, sizeof(_TABLE_XELF_RelTypes_SPARC) / sizeof(XBinary::XIDSTRING), sPrefix);
+    }
+
+    return mapResult;
+}
+
+// Relocation type implied by RELR entries (the machine's RELATIVE type)
+static quint32 _xelfRelativeType(quint16 nMachine)
+{
+    quint32 nResult = 0;
+
+    if ((nMachine == XELF_DEF::S_EM_386) || (nMachine == XELF_DEF::S_EM_X86_64)) {
+        nResult = 8;
+    } else if (nMachine == XELF_DEF::S_EM_ARM) {
+        nResult = 23;
+    } else if (nMachine == XELF_DEF::S_EM_AARCH64) {
+        nResult = 1027;
+    } else if (nMachine == XELF_DEF::S_EM_RISCV) {
+        nResult = 3;
+    } else if ((nMachine == XELF_DEF::S_EM_PPC) || (nMachine == XELF_DEF::S_EM_PPC64) || (nMachine == XELF_DEF::S_EM_SPARC) ||
+               (nMachine == XELF_DEF::S_EM_SPARC32PLUS) || (nMachine == XELF_DEF::S_EM_SPARCV9)) {
+        nResult = 22;
+    } else if (nMachine == XELF_DEF::S_EM_MIPS) {
+        nResult = 3;
+    }
+
+    return nResult;
+}
+
+static const qint32 XELF_MAX_RECORDS = 0x100000;
+
+// Read window over the device: tables with many small entries (relocations, symbols) are decoded from 256 KiB blocks
+// instead of one device read per field. A range that is not wholly inside the device is not served (nullptr): the caller
+// then falls back to the XBinary read_* functions, so results are identical either way.
+struct _XELF_READ_CACHE {
+    qint64 nStart;
+    qint64 nTotalSize;  // -1: not known yet
+    QByteArray baData;
+};
+
+static void _xelfCacheInit(_XELF_READ_CACHE *pCache)
+{
+    pCache->nStart = 0;
+    pCache->nTotalSize = -1;
+    pCache->baData.clear();
+}
+
+static const char *_xelfCachePtr(XELF *pELF, _XELF_READ_CACHE *pCache, qint64 nOffset, qint64 nSize)
+{
+    if ((nOffset < 0) || (nSize <= 0) || (nSize > 0x10000)) {
+        return nullptr;
+    }
+
+    if ((pCache->baData.size() > 0) && (nOffset >= pCache->nStart) && ((nOffset + nSize) <= (pCache->nStart + pCache->baData.size()))) {
+        return pCache->baData.constData() + (nOffset - pCache->nStart);
+    }
+
+    if (pCache->nTotalSize < 0) {
+        pCache->nTotalSize = pELF->getSize();
+    }
+
+    if ((nOffset > pCache->nTotalSize) || (nSize > (pCache->nTotalSize - nOffset))) {
+        return nullptr;
+    }
+
+    qint64 nChunkSize = qMin((qint64)0x40000, pCache->nTotalSize - nOffset);
+
+    pCache->nStart = nOffset;
+    pCache->baData = pELF->read_array(nOffset, nChunkSize);
+
+    if (pCache->baData.size() < nSize) {
+        pCache->baData.clear();
+
+        return nullptr;
+    }
+
+    return pCache->baData.constData();
+}
+
+static quint64 _xelfCacheRead(XELF *pELF, _XELF_READ_CACHE *pCache, qint64 nOffset, qint32 nSize, bool bIsBigEndian)
+{
+    quint64 nResult = 0;
+
+    const char *pData = _xelfCachePtr(pELF, pCache, nOffset, nSize);
+
+    if (pData) {
+        const uchar *pBytes = (const uchar *)pData;
+
+        if (nSize == 1) {
+            nResult = pBytes[0];
+        } else if (nSize == 2) {
+            nResult = bIsBigEndian ? qFromBigEndian<quint16>(pBytes) : qFromLittleEndian<quint16>(pBytes);
+        } else if (nSize == 4) {
+            nResult = bIsBigEndian ? qFromBigEndian<quint32>(pBytes) : qFromLittleEndian<quint32>(pBytes);
+        } else if (nSize == 8) {
+            nResult = bIsBigEndian ? qFromBigEndian<quint64>(pBytes) : qFromLittleEndian<quint64>(pBytes);
+        }
+    } else {
+        if (nSize == 1) {
+            nResult = pELF->read_uint8(nOffset);
+        } else if (nSize == 2) {
+            nResult = pELF->read_uint16(nOffset, bIsBigEndian);
+        } else if (nSize == 4) {
+            nResult = pELF->read_uint32(nOffset, bIsBigEndian);
+        } else if (nSize == 8) {
+            nResult = pELF->read_uint64(nOffset, bIsBigEndian);
+        }
+    }
+
+    return nResult;
+}
+
+struct _XELF_SYMTAB_CONTEXT {
+    qint64 nOffset;
+    qint64 nSize;  // bytes available, clamped to the device
+    qint64 nEntrySize;
+    qint64 nStringTableOffset;
+    qint64 nStringTableSize;
+    qint64 nXIndexOffset;  // SHT_SYMTAB_SHNDX of the table, -1: none
+    qint64 nXIndexSize;
+    QList<QString> listSectionNames;
+    QByteArray baStringTable;  // cached copy of the string table region (empty: read on demand)
+    _XELF_READ_CACHE *pCache;  // read window for the symbol table, may be nullptr
+};
+
+static QString _xelfGetSymbolName(XELF *pELF, const _XELF_SYMTAB_CONTEXT &context, quint32 nIndex, bool bIs64, bool bIsBigEndian)
+{
+    QString sResult;
+
+    if ((context.nOffset >= 0) && (context.nEntrySize > 0)) {
+        qint64 nRelOffset = (qint64)nIndex * context.nEntrySize;
+
+        if ((nRelOffset + context.nEntrySize) <= context.nSize) {
+            qint64 nEntryOffset = context.nOffset + nRelOffset;
+            quint32 nName = 0;
+            quint8 nInfo = 0;
+            quint32 nShndx = 0;
+            _XELF_READ_CACHE localCache;
+            _xelfCacheInit(&localCache);
+            _XELF_READ_CACHE *pCache = context.pCache ? context.pCache : &localCache;
+
+            nName = (quint32)_xelfCacheRead(pELF, pCache, nEntryOffset, 4, bIsBigEndian);
+
+            if (bIs64) {
+                nInfo = (quint8)_xelfCacheRead(pELF, pCache, nEntryOffset + 4, 1, bIsBigEndian);
+                nShndx = (quint16)_xelfCacheRead(pELF, pCache, nEntryOffset + 6, 2, bIsBigEndian);
+            } else {
+                nInfo = (quint8)_xelfCacheRead(pELF, pCache, nEntryOffset + 12, 1, bIsBigEndian);
+                nShndx = (quint16)_xelfCacheRead(pELF, pCache, nEntryOffset + 14, 2, bIsBigEndian);
+            }
+
+            if (nShndx == XELF_DEF::S_SHN_XINDEX) {
+                // Section symbol of a section with index >= SHN_LORESERVE: the real index is in SHT_SYMTAB_SHNDX
+                nShndx = 0xFFFFFFFF;
+
+                if ((context.nXIndexOffset >= 0) && (((qint64)nIndex * 4 + 4) <= context.nXIndexSize)) {
+                    nShndx = pELF->read_uint32(context.nXIndexOffset + (qint64)nIndex * 4, bIsBigEndian);
+                }
+            }
+
+            if ((nName != 0) && (nName < 0x7FFFFFFF) && (context.nStringTableOffset >= 0)) {
+                if (context.baStringTable.size() && (context.baStringTable.size() == context.nStringTableSize)) {
+                    sResult = _xelfStringFromTable(&context.baStringTable, nName);
+                } else {
+                    sResult = pELF->getStringFromIndex(context.nStringTableOffset, context.nStringTableSize, (qint32)nName);
+                }
+            }
+
+            if (sResult.isEmpty() && ((nInfo & 0x0F) == 3) && (nShndx < (quint32)context.listSectionNames.count())) {
+                sResult = context.listSectionNames.at(nShndx);
+            }
+        }
+    }
+
+    return sResult;
+}
+
+static void _xelfReadRelocEntry(XELF *pELF, _XELF_READ_CACHE *pCache, qint64 nOffset, bool bIs64, bool bIsBigEndian, bool bIsRela, bool bIsMIPS64,
+                                XELF::RELOC_RECORD *pRecord)
+{
+    if (bIs64) {
+        pRecord->nAddress = _xelfCacheRead(pELF, pCache, nOffset, 8, bIsBigEndian);
+        pRecord->nInfo = _xelfCacheRead(pELF, pCache, nOffset + 8, 8, bIsBigEndian);
+
+        if (bIsMIPS64) {
+            // MIPS64: r_sym (32), r_ssym (8), r_type3 (8), r_type2 (8), r_type (8), byte order independent of the word
+            pRecord->nSymbol = (quint32)_xelfCacheRead(pELF, pCache, nOffset + 8, 4, bIsBigEndian);
+            quint8 nType3 = (quint8)_xelfCacheRead(pELF, pCache, nOffset + 13, 1, bIsBigEndian);
+            quint8 nType2 = (quint8)_xelfCacheRead(pELF, pCache, nOffset + 14, 1, bIsBigEndian);
+            quint8 nType1 = (quint8)_xelfCacheRead(pELF, pCache, nOffset + 15, 1, bIsBigEndian);
+            pRecord->nType = (quint32)nType1 | ((quint32)nType2 << 8) | ((quint32)nType3 << 16);
+        } else {
+            pRecord->nSymbol = (quint32)(pRecord->nInfo >> 32);
+            pRecord->nType = (quint32)(pRecord->nInfo & 0xFFFFFFFF);
+        }
+
+        if (bIsRela) {
+            pRecord->nAddend = (qint64)_xelfCacheRead(pELF, pCache, nOffset + 16, 8, bIsBigEndian);
+        }
+    } else {
+        pRecord->nAddress = _xelfCacheRead(pELF, pCache, nOffset, 4, bIsBigEndian);
+        pRecord->nInfo = _xelfCacheRead(pELF, pCache, nOffset + 4, 4, bIsBigEndian);
+        pRecord->nSymbol = (quint32)(pRecord->nInfo >> 8);
+        pRecord->nType = (quint32)(pRecord->nInfo & 0xFF);
+
+        if (bIsRela) {
+            pRecord->nAddend = (qint32)(quint32)_xelfCacheRead(pELF, pCache, nOffset + 8, 4, bIsBigEndian);
+        }
+    }
+}
+
+static void _xelfExpandRelr(XELF *pELF, qint64 nOffset, qint64 nSize, bool bIs64, bool bIsBigEndian, XBinary::PDSTRUCT *pPdStruct, qint32 nLimit,
+                            QList<XADDR> *pListAddresses, QList<qint64> *pListWordOffsets)
+{
+    qint64 nWordSize = bIs64 ? 8 : 4;
+    qint64 nNumberOfWords = nSize / nWordSize;
+    quint64 nBase = 0;
+    qint32 nBitsPerWord = (qint32)(nWordSize * 8 - 1);
+
+    for (qint64 i = 0; (i < nNumberOfWords) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
+        qint64 nWordOffset = nOffset + i * nWordSize;
+        quint64 nWord = bIs64 ? pELF->read_uint64(nWordOffset, bIsBigEndian) : (quint64)pELF->read_uint32(nWordOffset, bIsBigEndian);
+
+        if ((nWord & 1) == 0) {
+            if (pListAddresses->count() >= nLimit) {
+                break;
+            }
+
+            pListAddresses->append(nWord);
+            pListWordOffsets->append(nWordOffset);
+            nBase = nWord + nWordSize;
+        } else {
+            quint64 nBitmap = nWord >> 1;
+
+            for (qint32 j = 0; (j < nBitsPerWord) && (nBitmap != 0); j++) {
+                if (nBitmap & 1) {
+                    if (pListAddresses->count() >= nLimit) {
+                        break;
+                    }
+
+                    pListAddresses->append(nBase + (quint64)j * nWordSize);
+                    pListWordOffsets->append(nWordOffset);
+                }
+
+                nBitmap >>= 1;
+            }
+
+            nBase += (quint64)nBitsPerWord * nWordSize;
+        }
+
+        if (pListAddresses->count() >= nLimit) {
+            break;
+        }
+    }
+}
+
+QList<XELF::NOTE_RECORD> XELF::getNoteRecords(bool bSegments, bool bSections, PDSTRUCT *pPdStruct)
+{
+    QList<XELF_DEF::Elf_Phdr> listProgramHeaders;
+    QList<XELF_DEF::Elf_Shdr> listSectionHeaders;
+
+    if (bSegments) {
+        listProgramHeaders = getElf_PhdrList(-1);
+    }
+
+    if (bSections) {
+        listSectionHeaders = getElf_ShdrList(-1);
+    }
+
+    return getNoteRecords(&listProgramHeaders, &listSectionHeaders, pPdStruct);
+}
+
+QList<XELF::NOTE_RECORD> XELF::getNoteRecords(QList<XELF_DEF::Elf_Phdr> *pListProgramHeaders, QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, PDSTRUCT *pPdStruct)
+{
+    QList<NOTE_RECORD> listResult;
+    QSet<qint64> stOffsets;
+
+    bool bIsBigEndian = isBigEndian();
+    qint64 nTotalSize = getSize();
+
+    for (qint32 nPass = 0; nPass < 2; nPass++) {
+        qint32 nNumberOfHeaders = 0;
+
+        if ((nPass == 0) && pListProgramHeaders) {
+            nNumberOfHeaders = pListProgramHeaders->count();
+        } else if ((nPass == 1) && pListSectionHeaders) {
+            nNumberOfHeaders = pListSectionHeaders->count();
+        }
+
+        for (qint32 i = 0; (i < nNumberOfHeaders) && isPdStructNotCanceled(pPdStruct); i++) {
+            qint64 nOffset = 0;
+            qint64 nSize = 0;
+            quint32 nAlign = 4;
+            bool bIsNote = false;
+
+            if (nPass == 0) {
+                const XELF_DEF::Elf_Phdr &phdr = pListProgramHeaders->at(i);
+
+                if (phdr.p_type == XELF_DEF::S_PT_NOTE) {
+                    bIsNote = true;
+                    nOffset = (qint64)phdr.p_offset;
+                    nSize = _xelfClampSize(nOffset, (qint64)phdr.p_filesz, nTotalSize);
+                    nAlign = (phdr.p_align == 8) ? 8 : 4;
+                }
+            } else {
+                const XELF_DEF::Elf_Shdr &shdr = pListSectionHeaders->at(i);
+
+                if (shdr.sh_type == XELF_DEF::S_SHT_NOTE) {
+                    bIsNote = true;
+                    nOffset = (qint64)shdr.sh_offset;
+                    nSize = _xelfClampSize(nOffset, (qint64)shdr.sh_size, nTotalSize);
+                    nAlign = (shdr.sh_addralign == 8) ? 8 : 4;
+                }
+            }
+
+            if (bIsNote && (nSize > 0)) {
+                QList<NOTE_RECORD> listNotes = _getNoteRecords(nOffset, nSize, nAlign, bIsBigEndian, pPdStruct);
+                qint32 nNumberOfNotes = listNotes.count();
+
+                for (qint32 j = 0; j < nNumberOfNotes; j++) {
+                    NOTE_RECORD record = listNotes.at(j);
+
+                    if (!stOffsets.contains(record.nOffset)) {
+                        record.bIsSection = (nPass == 1);
+                        record.nSourceIndex = i;
+                        stOffsets.insert(record.nOffset);
+                        listResult.append(record);
+                    }
+                }
+            }
+
+            if (listResult.count() >= XELF_MAX_RECORDS) {
+                break;
+            }
+        }
+    }
+
+    return listResult;
+}
+
+QList<XELF::NOTE_RECORD> XELF::_getNoteRecords(qint64 nOffset, qint64 nSize, quint32 nAlign, bool bIsBigEndian, PDSTRUCT *pPdStruct)
+{
+    QList<NOTE_RECORD> listResult;
+
+    if (nAlign != 8) {
+        nAlign = 4;
+    }
+
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    while ((nSize >= 12) && isPdStructNotCanceled(pPdStruct) && (listResult.count() < 0x10000)) {
+        quint32 nNameSize = read_uint32(nOffset + 0, bIsBigEndian);
+        quint32 nDescSize = read_uint32(nOffset + 4, bIsBigEndian);
+        quint32 nType = read_uint32(nOffset + 8, bIsBigEndian);
+
+        qint64 nDescRelOffset = _xelfAlignUp(12 + (qint64)nNameSize, nAlign);
+        qint64 nNoteSize = _xelfAlignUp(nDescRelOffset + (qint64)nDescSize, nAlign);
+
+        if ((nDescRelOffset + (qint64)nDescSize) > nSize) {
+            break;
+        }
+
+        NOTE_RECORD record = {};
+        record.nOffset = nOffset;
+        record.nSize = qMin(nNoteSize, nSize);
+        record.nNameSize = nNameSize;
+        record.nDescSize = nDescSize;
+        record.nType = nType;
+        record.nAlign = nAlign;
+        record.nSourceIndex = -1;
+
+        if (nNameSize >= 1) {
+            record.sName = read_ansiString(nOffset + 12, nNameSize - 1);
+        }
+
+        record.nDataOffset = nOffset + nDescRelOffset;
+        record.nDataSize = nDescSize;
+
+        listResult.append(record);
+
+        nOffset += record.nSize;
+        nSize -= record.nSize;
+    }
+
+    return listResult;
+}
+
+XELF::NOTE_GNU_ABI_TAG XELF::_readNoteGnuAbiTag(const NOTE_RECORD &noteRecord)
+{
+    NOTE_GNU_ABI_TAG result = {};
+
+    if ((noteRecord.sName == "GNU") && (noteRecord.nType == XELF_DEF::S_NT_GNU_ABI_TAG) && (noteRecord.nDataSize >= 16) && checkOffsetSize(noteRecord.nDataOffset, 16)) {
+        bool bIsBigEndian = isBigEndian();
+
+        result.nOS = read_uint32(noteRecord.nDataOffset + 0, bIsBigEndian);
+        result.nMajor = read_uint32(noteRecord.nDataOffset + 4, bIsBigEndian);
+        result.nMinor = read_uint32(noteRecord.nDataOffset + 8, bIsBigEndian);
+        result.nSubMinor = read_uint32(noteRecord.nDataOffset + 12, bIsBigEndian);
+        result.bIsValid = true;
+    }
+
+    return result;
+}
+
+XELF::NOTE_GNU_BUILD_ID XELF::_readNoteGnuBuildId(const NOTE_RECORD &noteRecord)
+{
+    NOTE_GNU_BUILD_ID result = {};
+
+    if ((noteRecord.sName == "GNU") && (noteRecord.nType == XELF_DEF::S_NT_GNU_BUILD_ID) && (noteRecord.nDataSize > 0) && (noteRecord.nDataSize <= 0x1000) &&
+        checkOffsetSize(noteRecord.nDataOffset, noteRecord.nDataSize)) {
+        result.baBuildId = read_array(noteRecord.nDataOffset, noteRecord.nDataSize);
+        result.sBuildId = QString::fromLatin1(result.baBuildId.toHex());
+        result.bIsValid = (result.baBuildId.size() == noteRecord.nDataSize);
+    }
+
+    return result;
+}
+
+QList<XELF::NOTE_GNU_PROPERTY> XELF::_readNoteGnuProperties(const NOTE_RECORD &noteRecord, PDSTRUCT *pPdStruct)
+{
+    QList<NOTE_GNU_PROPERTY> listResult;
+
+    if ((noteRecord.sName == "GNU") && (noteRecord.nType == XELF_DEF::S_NT_GNU_PROPERTY_TYPE_0) && (noteRecord.nDataSize > 0) &&
+        checkOffsetSize(noteRecord.nDataOffset, noteRecord.nDataSize)) {
+        bool bIsBigEndian = isBigEndian();
+        qint64 nAlign = is64() ? 8 : 4;
+        qint64 nPos = 0;
+
+        while (((nPos + 8) <= noteRecord.nDataSize) && isPdStructNotCanceled(pPdStruct) && (listResult.count() < 0x1000)) {
+            NOTE_GNU_PROPERTY record = {};
+            record.nOffset = noteRecord.nDataOffset + nPos;
+            record.nType = read_uint32(record.nOffset, bIsBigEndian);
+            record.nDataSize = read_uint32(record.nOffset + 4, bIsBigEndian);
+            record.nDataOffset = record.nOffset + 8;
+
+            if ((nPos + 8 + (qint64)record.nDataSize) > noteRecord.nDataSize) {
+                break;
+            }
+
+            if (record.nDataSize == 4) {
+                record.nValue = read_uint32(record.nDataOffset, bIsBigEndian);
+            } else if (record.nDataSize == 8) {
+                record.nValue = read_uint64(record.nDataOffset, bIsBigEndian);
+            }
+
+            listResult.append(record);
+
+            nPos = _xelfAlignUp(nPos + 8 + (qint64)record.nDataSize, nAlign);
+        }
+    }
+
+    return listResult;
+}
+
+XELF::NOTE_PRSTATUS XELF::_readNotePrStatus(const NOTE_RECORD &noteRecord)
+{
+    NOTE_PRSTATUS result = {};
+    result.nFpValid = -1;
+
+    if ((noteRecord.sName == "CORE") && (noteRecord.nType == XELF_DEF::S_NT_PRSTATUS) && checkOffsetSize(noteRecord.nDataOffset, noteRecord.nDataSize)) {
+        bool bIsBigEndian = isBigEndian();
+        bool bIs64 = is64();
+        qint64 nWordSize = bIs64 ? 8 : 4;
+        // struct elf_prstatus: elf_siginfo (12), short pr_cursig, long pr_sigpend, long pr_sighold, 4 x pid_t, 4 x timeval, pr_reg, int pr_fpvalid
+        qint64 nSigPendOffset = 16;
+        qint64 nPidOffset = nSigPendOffset + 2 * nWordSize;
+        qint64 nTimesOffset = nPidOffset + 16;
+        qint64 nRegOffset = nTimesOffset + 8 * nWordSize;
+
+        if (noteRecord.nDataSize >= nRegOffset) {
+            qint64 nBase = noteRecord.nDataOffset;
+
+            result.nSigNo = read_int32(nBase + 0, bIsBigEndian);
+            result.nSigCode = read_int32(nBase + 4, bIsBigEndian);
+            result.nSigErrno = read_int32(nBase + 8, bIsBigEndian);
+            result.nCurSig = read_uint16(nBase + 12, bIsBigEndian);
+
+            if (bIs64) {
+                result.nSigPend = read_uint64(nBase + nSigPendOffset, bIsBigEndian);
+                result.nSigHold = read_uint64(nBase + nSigPendOffset + 8, bIsBigEndian);
+            } else {
+                result.nSigPend = read_uint32(nBase + nSigPendOffset, bIsBigEndian);
+                result.nSigHold = read_uint32(nBase + nSigPendOffset + 4, bIsBigEndian);
+            }
+
+            result.nPid = read_uint32(nBase + nPidOffset + 0, bIsBigEndian);
+            result.nPPid = read_uint32(nBase + nPidOffset + 4, bIsBigEndian);
+            result.nPGrp = read_uint32(nBase + nPidOffset + 8, bIsBigEndian);
+            result.nSid = read_uint32(nBase + nPidOffset + 12, bIsBigEndian);
+
+            quint64 nTimes[8] = {};
+
+            for (qint32 i = 0; i < 8; i++) {
+                qint64 nTimeOffset = nBase + nTimesOffset + i * nWordSize;
+                nTimes[i] = bIs64 ? read_uint64(nTimeOffset, bIsBigEndian) : (quint64)read_uint32(nTimeOffset, bIsBigEndian);
+            }
+
+            result.nUTimeSec = nTimes[0];
+            result.nUTimeUSec = nTimes[1];
+            result.nSTimeSec = nTimes[2];
+            result.nSTimeUSec = nTimes[3];
+            result.nCUTimeSec = nTimes[4];
+            result.nCUTimeUSec = nTimes[5];
+            result.nCSTimeSec = nTimes[6];
+            result.nCSTimeUSec = nTimes[7];
+
+            result.nRegOffset = nBase + nRegOffset;
+
+            qint64 nRegSize = noteRecord.nDataSize - nRegOffset - 4;
+
+            if (nRegSize > 0) {
+                result.nRegSize = nRegSize - (nRegSize % nWordSize);
+                result.nFpValid = read_int32(result.nRegOffset + result.nRegSize, bIsBigEndian);
+            }
+
+            result.bIsValid = true;
+        }
+    }
+
+    return result;
+}
+
+XELF::NOTE_PRPSINFO XELF::_readNotePrPsInfo(const NOTE_RECORD &noteRecord)
+{
+    NOTE_PRPSINFO result = {};
+
+    if ((noteRecord.sName == "CORE") && (noteRecord.nType == XELF_DEF::S_NT_PRPSINFO) && checkOffsetSize(noteRecord.nDataOffset, noteRecord.nDataSize)) {
+        bool bIsBigEndian = isBigEndian();
+        bool bIs64 = is64();
+        qint64 nBase = noteRecord.nDataOffset;
+        qint64 nIdsOffset = 0;
+        qint64 nNamesOffset = 0;
+        bool bUid16 = false;
+        qint64 nNeeded = 0;
+
+        // struct elf_prpsinfo: 4 x char, long pr_flag, uid, gid, 4 x pid_t, char pr_fname[16], char pr_psargs[80]
+        if (bIs64) {
+            nIdsOffset = 16;
+            nNeeded = 136;
+        } else if (noteRecord.nDataSize >= 128) {
+            nIdsOffset = 8;
+            nNeeded = 128;
+        } else {
+            nIdsOffset = 8;  // 16-bit uid/gid (i386, ARM)
+            nNeeded = 124;
+            bUid16 = true;
+        }
+
+        if (noteRecord.nDataSize >= nNeeded) {
+            result.nState = read_uint8(nBase + 0);
+            result.nSName = read_uint8(nBase + 1);
+            result.nZomb = read_uint8(nBase + 2);
+            result.nNice = (qint8)read_uint8(nBase + 3);
+
+            if (bIs64) {
+                result.nFlag = read_uint64(nBase + 8, bIsBigEndian);
+            } else {
+                result.nFlag = read_uint32(nBase + 4, bIsBigEndian);
+            }
+
+            qint64 nPidOffset = 0;
+
+            if (bUid16) {
+                result.nUid = read_uint16(nBase + nIdsOffset, bIsBigEndian);
+                result.nGid = read_uint16(nBase + nIdsOffset + 2, bIsBigEndian);
+                nPidOffset = nIdsOffset + 4;
+            } else {
+                result.nUid = read_uint32(nBase + nIdsOffset, bIsBigEndian);
+                result.nGid = read_uint32(nBase + nIdsOffset + 4, bIsBigEndian);
+                nPidOffset = nIdsOffset + 8;
+            }
+
+            result.nPid = read_uint32(nBase + nPidOffset + 0, bIsBigEndian);
+            result.nPPid = read_uint32(nBase + nPidOffset + 4, bIsBigEndian);
+            result.nPGrp = read_uint32(nBase + nPidOffset + 8, bIsBigEndian);
+            result.nSid = read_uint32(nBase + nPidOffset + 12, bIsBigEndian);
+
+            nNamesOffset = nPidOffset + 16;
+
+            result.sFileName = read_ansiString(nBase + nNamesOffset, 16);
+            result.sPsArgs = read_ansiString(nBase + nNamesOffset + 16, 80);
+            result.bIsValid = true;
+        }
+    }
+
+    return result;
+}
+
+QList<XELF::NOTE_AUXV_RECORD> XELF::_readNoteAuxv(const NOTE_RECORD &noteRecord, PDSTRUCT *pPdStruct)
+{
+    QList<NOTE_AUXV_RECORD> listResult;
+
+    if ((noteRecord.sName == "CORE") && (noteRecord.nType == XELF_DEF::S_NT_AUXV) && checkOffsetSize(noteRecord.nDataOffset, noteRecord.nDataSize)) {
+        bool bIsBigEndian = isBigEndian();
+        bool bIs64 = is64();
+        qint64 nWordSize = bIs64 ? 8 : 4;
+        qint64 nNumberOfRecords = qMin(noteRecord.nDataSize / (2 * nWordSize), (qint64)0x10000);
+
+        for (qint64 i = 0; (i < nNumberOfRecords) && isPdStructNotCanceled(pPdStruct); i++) {
+            NOTE_AUXV_RECORD record = {};
+            record.nOffset = noteRecord.nDataOffset + i * 2 * nWordSize;
+
+            if (bIs64) {
+                record.nType = read_uint64(record.nOffset, bIsBigEndian);
+                record.nValue = read_uint64(record.nOffset + 8, bIsBigEndian);
+            } else {
+                record.nType = read_uint32(record.nOffset, bIsBigEndian);
+                record.nValue = read_uint32(record.nOffset + 4, bIsBigEndian);
+            }
+
+            listResult.append(record);
+
+            if (record.nType == 0) {  // AT_NULL
+                break;
+            }
+        }
+    }
+
+    return listResult;
+}
+
+XELF::NOTE_FILE XELF::_readNoteFile(const NOTE_RECORD &noteRecord, PDSTRUCT *pPdStruct)
+{
+    NOTE_FILE result = {};
+
+    if ((noteRecord.sName == "CORE") && (noteRecord.nType == XELF_DEF::S_NT_FILE) && checkOffsetSize(noteRecord.nDataOffset, noteRecord.nDataSize)) {
+        bool bIsBigEndian = isBigEndian();
+        bool bIs64 = is64();
+        qint64 nWordSize = bIs64 ? 8 : 4;
+
+        if (noteRecord.nDataSize >= 2 * nWordSize) {
+            qint64 nBase = noteRecord.nDataOffset;
+
+            if (bIs64) {
+                result.nCount = read_uint64(nBase, bIsBigEndian);
+                result.nPageSize = read_uint64(nBase + 8, bIsBigEndian);
+            } else {
+                result.nCount = read_uint32(nBase, bIsBigEndian);
+                result.nPageSize = read_uint32(nBase + 4, bIsBigEndian);
+            }
+
+            qint64 nMaxCount = (noteRecord.nDataSize - 2 * nWordSize) / (3 * nWordSize);
+
+            if ((result.nCount <= (quint64)nMaxCount) && (result.nCount <= 0x100000)) {
+                qint64 nTableOffset = nBase + 2 * nWordSize;
+                qint64 nNamesOffset = nTableOffset + (qint64)result.nCount * 3 * nWordSize;
+                qint64 nNamesSize = (nBase + noteRecord.nDataSize) - nNamesOffset;
+                QByteArray baNames = read_array(nNamesOffset, nNamesSize);
+                qint32 nNamePos = 0;
+
+                for (quint64 i = 0; (i < result.nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+                    NOTE_FILE_RECORD record = {};
+                    qint64 nRecordOffset = nTableOffset + (qint64)i * 3 * nWordSize;
+
+                    if (bIs64) {
+                        record.nStart = read_uint64(nRecordOffset, bIsBigEndian);
+                        record.nEnd = read_uint64(nRecordOffset + 8, bIsBigEndian);
+                        record.nFileOffset = read_uint64(nRecordOffset + 16, bIsBigEndian);
+                    } else {
+                        record.nStart = read_uint32(nRecordOffset, bIsBigEndian);
+                        record.nEnd = read_uint32(nRecordOffset + 4, bIsBigEndian);
+                        record.nFileOffset = read_uint32(nRecordOffset + 8, bIsBigEndian);
+                    }
+
+                    if (nNamePos < baNames.size()) {
+                        qint32 nEnd = baNames.indexOf('\0', nNamePos);
+
+                        if (nEnd == -1) {
+                            nEnd = baNames.size();
+                        }
+
+                        record.sFileName = QString::fromUtf8(baNames.constData() + nNamePos, nEnd - nNamePos);
+                        nNamePos = nEnd + 1;
+                    }
+
+                    result.listRecords.append(record);
+                }
+
+                result.bIsValid = true;
+            }
+        }
+    }
+
+    return result;
+}
+
+QMap<quint64, QString> XELF::getNoteTypesGNUS()
+{
+    return XBinary::XIDSTRING_createMap(_TABLE_XELF_NoteTypes_GNU, sizeof(_TABLE_XELF_NoteTypes_GNU) / sizeof(XBinary::XIDSTRING));
+}
+
+QMap<quint64, QString> XELF::getNoteTypesCoreS()
+{
+    return XBinary::XIDSTRING_createMap(_TABLE_XELF_NoteTypes_Core, sizeof(_TABLE_XELF_NoteTypes_Core) / sizeof(XBinary::XIDSTRING));
+}
+
+QMap<quint64, QString> XELF::getGnuPropertyTypesS()
+{
+    return XBinary::XIDSTRING_createMap(_TABLE_XELF_GnuPropertyTypes, sizeof(_TABLE_XELF_GnuPropertyTypes) / sizeof(XBinary::XIDSTRING));
+}
+
+QList<XELF::RELOC_RECORD> XELF::getRelocRecords(PDSTRUCT *pPdStruct)
+{
+    QList<RELOC_RECORD> listResult;
+
+    QList<XELF_DEF::Elf_Shdr> listSectionHeaders = getElf_ShdrList(-1);
+
+    bool bSections = false;
+
+    qint32 nNumberOfSections = listSectionHeaders.count();
+
+    for (qint32 i = 0; i < nNumberOfSections; i++) {
+        quint32 nType = listSectionHeaders.at(i).sh_type;
+
+        if ((nType == XELF_DEF::S_SHT_REL) || (nType == XELF_DEF::S_SHT_RELA) || (nType == XELF_DEF::S_SHT_RELR) || (nType == XELF_DEF::S_SHT_ANDROID_RELR)) {
+            bSections = true;
+            break;
+        }
+    }
+
+    if (bSections) {
+        listResult = getRelocRecordsFromSections(&listSectionHeaders, pPdStruct);
+    } else {
+        _MEMORY_MAP memoryMap = getMemoryMap(MAPMODE_UNKNOWN, pPdStruct);
+        QList<XELF_DEF::Elf_Phdr> listProgramHeaders = getElf_PhdrList(-1);
+        QList<TAG_STRUCT> listTagStructs = getTagStructs(&listProgramHeaders, &memoryMap);
+
+        listResult = getRelocRecordsFromDynamic(&memoryMap, &listTagStructs, pPdStruct);
+    }
+
+    return listResult;
+}
+
+QList<XELF::RELOC_RECORD> XELF::getRelocRecordsFromSections(QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, PDSTRUCT *pPdStruct)
+{
+    QList<RELOC_RECORD> listResult;
+
+    if (!pListSectionHeaders) {
+        return listResult;
+    }
+
+    bool bIs64 = is64();
+    bool bIsBigEndian = isBigEndian();
+    quint16 nMachine = getHdr().e_machine;
+    bool bIsMIPS64 = bIs64 && (nMachine == XELF_DEF::S_EM_MIPS);
+    qint64 nTotalSize = getSize();
+    QMap<quint64, QString> mapTypes = _xelfRelTypes(nMachine, PREFIX_R);
+
+    QByteArray baStringTable = getSection(getSectionStringTable());
+    QList<SECTION_RECORD> listSectionRecords = getSectionRecords(pListSectionHeaders, isImage(), &baStringTable);
+    QList<QString> listSectionNames;
+
+    for (qint32 i = 0; i < listSectionRecords.count(); i++) {
+        listSectionNames.append(listSectionRecords.at(i).sName);
+    }
+
+    qint32 nNumberOfSections = pListSectionHeaders->count();
+    qint32 nCachedStringSection = -1;  // relocatable objects have many REL sections sharing one string table: read it once
+    QByteArray baCachedStringTable;
+    qint32 nCachedXIndexSymtab = -1;
+    qint64 nCachedXIndexOffset = -1;
+    qint64 nCachedXIndexSize = 0;
+    _XELF_READ_CACHE relocCache;
+    _XELF_READ_CACHE symbolCache;
+    _xelfCacheInit(&relocCache);
+    _xelfCacheInit(&symbolCache);
+
+    for (qint32 i = 0; (i < nNumberOfSections) && isPdStructNotCanceled(pPdStruct); i++) {
+        const XELF_DEF::Elf_Shdr &shdr = pListSectionHeaders->at(i);
+
+        bool bIsRel = (shdr.sh_type == XELF_DEF::S_SHT_REL);
+        bool bIsRela = (shdr.sh_type == XELF_DEF::S_SHT_RELA);
+        bool bIsRelr = (shdr.sh_type == XELF_DEF::S_SHT_RELR) || (shdr.sh_type == XELF_DEF::S_SHT_ANDROID_RELR);
+
+        if (!(bIsRel || bIsRela || bIsRelr)) {
+            continue;
+        }
+
+        qint64 nOffset = (qint64)shdr.sh_offset;
+        qint64 nSize = _xelfClampSize(nOffset, (qint64)shdr.sh_size, nTotalSize);
+
+        qint32 nTargetSection = -1;
+        QString sTargetSectionName;
+
+        if ((shdr.sh_info != 0) && (shdr.sh_info < (quint32)nNumberOfSections)) {
+            nTargetSection = (qint32)shdr.sh_info;
+
+            if (nTargetSection < listSectionNames.count()) {
+                sTargetSectionName = listSectionNames.at(nTargetSection);
+            }
+        }
+
+        if (bIsRelr) {
+            QList<XADDR> listAddresses;
+            QList<qint64> listWordOffsets;
+
+            _xelfExpandRelr(this, nOffset, nSize, bIs64, bIsBigEndian, pPdStruct, XELF_MAX_RECORDS - listResult.count(), &listAddresses, &listWordOffsets);
+
+            quint32 nRelativeType = _xelfRelativeType(nMachine);
+            qint32 nNumberOfAddresses = listAddresses.count();
+
+            for (qint32 j = 0; j < nNumberOfAddresses; j++) {
+                RELOC_RECORD record = {};
+                record.nOffset = listWordOffsets.at(j);
+                record.nSource = RELOC_SOURCE_SECTION;
+                record.nTableIndex = i;
+                record.bIsRelr = true;
+                record.nAddress = listAddresses.at(j);
+                record.nType = nRelativeType;
+                record.sTypeName = mapTypes.value(nRelativeType);
+                record.nTargetSection = nTargetSection;
+                record.sTargetSectionName = sTargetSectionName;
+
+                listResult.append(record);
+            }
+        } else {
+            qint64 nEntrySize = 0;
+
+            if (bIs64) {
+                nEntrySize = bIsRela ? 24 : 16;
+            } else {
+                nEntrySize = bIsRela ? 12 : 8;
+            }
+
+            _XELF_SYMTAB_CONTEXT context = {};
+            context.nOffset = -1;
+            context.nStringTableOffset = -1;
+            context.nXIndexOffset = -1;
+            context.listSectionNames = listSectionNames;
+            context.pCache = &symbolCache;
+
+            if (shdr.sh_link < (quint32)nNumberOfSections) {
+                const XELF_DEF::Elf_Shdr &symShdr = pListSectionHeaders->at((qint32)shdr.sh_link);
+
+                if ((symShdr.sh_type == XELF_DEF::S_SHT_SYMTAB) || (symShdr.sh_type == XELF_DEF::S_SHT_DYNSYM)) {
+                    if (nCachedXIndexSymtab != (qint32)shdr.sh_link) {
+                        nCachedXIndexSymtab = (qint32)shdr.sh_link;
+                        nCachedXIndexOffset = -1;
+                        nCachedXIndexSize = 0;
+
+                        for (qint32 k = 0; k < nNumberOfSections; k++) {
+                            const XELF_DEF::Elf_Shdr &xShdr = pListSectionHeaders->at(k);
+
+                            if ((xShdr.sh_type == XELF_DEF::S_SHT_SYMTAB_SHNDX) && (xShdr.sh_link == shdr.sh_link)) {
+                                nCachedXIndexOffset = (qint64)xShdr.sh_offset;
+                                nCachedXIndexSize = _xelfClampSize(nCachedXIndexOffset, (qint64)xShdr.sh_size, nTotalSize);
+                                break;
+                            }
+                        }
+                    }
+
+                    context.nXIndexOffset = nCachedXIndexOffset;
+                    context.nXIndexSize = nCachedXIndexSize;
+
+                    context.nOffset = (qint64)symShdr.sh_offset;
+                    context.nSize = _xelfClampSize(context.nOffset, (qint64)symShdr.sh_size, nTotalSize);
+                    context.nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+
+                    if (symShdr.sh_link < (quint32)nNumberOfSections) {
+                        const XELF_DEF::Elf_Shdr &strShdr = pListSectionHeaders->at((qint32)symShdr.sh_link);
+                        context.nStringTableOffset = (qint64)strShdr.sh_offset;
+                        context.nStringTableSize = _xelfClampSize(context.nStringTableOffset, (qint64)strShdr.sh_size, nTotalSize);
+                        if (nCachedStringSection != (qint32)symShdr.sh_link) {
+                            nCachedStringSection = (qint32)symShdr.sh_link;
+                            baCachedStringTable = _xelfReadStringTable(this, context.nStringTableOffset, context.nStringTableSize);
+                        }
+
+                        context.baStringTable = baCachedStringTable;
+                    }
+                }
+            }
+
+            qint64 nNumberOfEntries = nSize / nEntrySize;
+
+            for (qint64 j = 0; (j < nNumberOfEntries) && (listResult.count() < XELF_MAX_RECORDS) && isPdStructNotCanceled(pPdStruct); j++) {
+                RELOC_RECORD record = {};
+                record.nOffset = nOffset + j * nEntrySize;
+                record.nSource = RELOC_SOURCE_SECTION;
+                record.nTableIndex = i;
+                record.bIsRela = bIsRela;
+                record.nTargetSection = nTargetSection;
+                record.sTargetSectionName = sTargetSectionName;
+
+                _xelfReadRelocEntry(this, &relocCache, record.nOffset, bIs64, bIsBigEndian, bIsRela, bIsMIPS64, &record);
+
+                record.sTypeName = mapTypes.value(bIsMIPS64 ? (record.nType & 0xFF) : record.nType);
+
+                if (record.nSymbol != 0) {
+                    record.sSymbolName = _xelfGetSymbolName(this, context, record.nSymbol, bIs64, bIsBigEndian);
+                }
+
+                listResult.append(record);
+            }
+        }
+
+        if (listResult.count() >= XELF_MAX_RECORDS) {
+            break;
+        }
+    }
+
+    return listResult;
+}
+
+QList<XELF::RELOC_RECORD> XELF::getRelocRecordsFromDynamic(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, PDSTRUCT *pPdStruct)
+{
+    QList<RELOC_RECORD> listResult;
+
+    if ((!pMemoryMap) || (!pListTagStructs)) {
+        return listResult;
+    }
+
+    bool bIs64 = is64();
+    bool bIsBigEndian = isBigEndian();
+    quint16 nMachine = getHdr().e_machine;
+    bool bIsMIPS64 = bIs64 && (nMachine == XELF_DEF::S_EM_MIPS);
+    qint64 nTotalSize = getSize();
+    QMap<quint64, QString> mapTypes = _xelfRelTypes(nMachine, PREFIX_R);
+
+    _XELF_READ_CACHE relocCache;
+    _XELF_READ_CACHE symbolCache;
+    _xelfCacheInit(&relocCache);
+    _xelfCacheInit(&symbolCache);
+
+    _XELF_SYMTAB_CONTEXT context = {};
+    context.nOffset = -1;
+    context.nStringTableOffset = -1;
+    context.nXIndexOffset = -1;
+    context.pCache = &symbolCache;
+
+    context.nOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_SYMTAB, bIs64);
+
+    if (context.nOffset >= 0) {
+        context.nSize = _xelfClampSize(context.nOffset, nTotalSize, nTotalSize);
+        context.nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+    }
+
+    if (_getTagStructs(pListTagStructs, XELF_DEF::S_DT_STRSZ).count()) {
+        context.nStringTableOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_STRTAB, bIs64);
+        context.nStringTableSize = _xelfClampSize(context.nStringTableOffset, _xelfTagValue(pListTagStructs, XELF_DEF::S_DT_STRSZ, bIs64, 0), nTotalSize);
+        context.baStringTable = _xelfReadStringTable(this, context.nStringTableOffset, context.nStringTableSize);
+    }
+
+    QSet<qint64> stOffsets;
+
+    // RELA, REL, JMPREL (REL or RELA by DT_PLTREL), RELR
+    for (qint32 nPass = 0; (nPass < 4) && isPdStructNotCanceled(pPdStruct); nPass++) {
+        qint64 nTagAddress = 0;
+        qint64 nTagSize = 0;
+        quint32 nSource = RELOC_SOURCE_UNKNOWN;
+        bool bIsRela = false;
+        bool bIsRelr = false;
+        bool bPresent = false;
+
+        if (nPass == 0) {
+            QList<TAG_STRUCT> listTab = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_RELA);
+            QList<TAG_STRUCT> listSize = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_RELASZ);
+
+            if (listTab.count() && listSize.count()) {
+                bPresent = true;
+                nTagAddress = listTab.at(0).nValue;
+                nTagSize = listSize.at(0).nValue;
+                nSource = RELOC_SOURCE_DT_RELA;
+                bIsRela = true;
+            }
+        } else if (nPass == 1) {
+            QList<TAG_STRUCT> listTab = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_REL);
+            QList<TAG_STRUCT> listSize = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_RELSZ);
+
+            if (listTab.count() && listSize.count()) {
+                bPresent = true;
+                nTagAddress = listTab.at(0).nValue;
+                nTagSize = listSize.at(0).nValue;
+                nSource = RELOC_SOURCE_DT_REL;
+            }
+        } else if (nPass == 2) {
+            QList<TAG_STRUCT> listTab = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_JMPREL);
+            QList<TAG_STRUCT> listSize = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_PLTRELSZ);
+            QList<TAG_STRUCT> listPltRel = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_PLTREL);
+
+            if (listTab.count() && listSize.count()) {
+                bPresent = true;
+                nTagAddress = listTab.at(0).nValue;
+                nTagSize = listSize.at(0).nValue;
+                nSource = RELOC_SOURCE_DT_JMPREL;
+
+                if (listPltRel.count()) {
+                    bIsRela = (listPltRel.at(0).nValue == XELF_DEF::S_DT_RELA);
+                } else {
+                    bIsRela = (_getTagStructs(pListTagStructs, XELF_DEF::S_DT_RELA).count() > 0);
+                }
+            }
+        } else if (nPass == 3) {
+            QList<TAG_STRUCT> listTab = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_RELR);
+            QList<TAG_STRUCT> listSize = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_RELRSZ);
+
+            if (listTab.isEmpty() || listSize.isEmpty()) {
+                listTab = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_ANDROID_RELR);
+                listSize = _getTagStructs(pListTagStructs, XELF_DEF::S_DT_ANDROID_RELRSZ);
+            }
+
+            if (listTab.count() && listSize.count()) {
+                bPresent = true;
+                nTagAddress = listTab.at(0).nValue;
+                nTagSize = listSize.at(0).nValue;
+                nSource = RELOC_SOURCE_DT_RELR;
+                bIsRelr = true;
+            }
+        }
+
+        if (!bPresent) {
+            continue;
+        }
+
+        if (!bIs64) {
+            nTagAddress = (quint32)nTagAddress;
+            nTagSize = (quint32)nTagSize;
+        }
+
+        qint64 nOffset = addressToOffset(pMemoryMap, (XADDR)nTagAddress);
+        qint64 nSize = _xelfClampSize(nOffset, nTagSize, nTotalSize);
+
+        if (nSize <= 0) {
+            continue;
+        }
+
+        if (bIsRelr) {
+            QList<XADDR> listAddresses;
+            QList<qint64> listWordOffsets;
+
+            _xelfExpandRelr(this, nOffset, nSize, bIs64, bIsBigEndian, pPdStruct, XELF_MAX_RECORDS - listResult.count(), &listAddresses, &listWordOffsets);
+
+            quint32 nRelativeType = _xelfRelativeType(nMachine);
+            qint32 nNumberOfAddresses = listAddresses.count();
+
+            for (qint32 j = 0; j < nNumberOfAddresses; j++) {
+                RELOC_RECORD record = {};
+                record.nOffset = listWordOffsets.at(j);
+                record.nSource = nSource;
+                record.nTableIndex = -1;
+                record.bIsRelr = true;
+                record.nAddress = listAddresses.at(j);
+                record.nType = nRelativeType;
+                record.sTypeName = mapTypes.value(nRelativeType);
+                record.nTargetSection = -1;
+
+                listResult.append(record);
+            }
+        } else {
+            qint64 nEntrySize = 0;
+
+            if (bIs64) {
+                nEntrySize = bIsRela ? 24 : 16;
+            } else {
+                nEntrySize = bIsRela ? 12 : 8;
+            }
+
+            qint64 nNumberOfEntries = nSize / nEntrySize;
+
+            for (qint64 j = 0; (j < nNumberOfEntries) && (listResult.count() < XELF_MAX_RECORDS) && isPdStructNotCanceled(pPdStruct); j++) {
+                qint64 nEntryOffset = nOffset + j * nEntrySize;
+
+                // DT_JMPREL is often inside DT_RELA/DT_REL: report each entry once
+                if (stOffsets.contains(nEntryOffset)) {
+                    continue;
+                }
+
+                stOffsets.insert(nEntryOffset);
+
+                RELOC_RECORD record = {};
+                record.nOffset = nEntryOffset;
+                record.nSource = nSource;
+                record.nTableIndex = -1;
+                record.bIsRela = bIsRela;
+                record.nTargetSection = -1;
+
+                _xelfReadRelocEntry(this, &relocCache, record.nOffset, bIs64, bIsBigEndian, bIsRela, bIsMIPS64, &record);
+
+                record.sTypeName = mapTypes.value(bIsMIPS64 ? (record.nType & 0xFF) : record.nType);
+
+                if (record.nSymbol != 0) {
+                    record.sSymbolName = _xelfGetSymbolName(this, context, record.nSymbol, bIs64, bIsBigEndian);
+                }
+
+                listResult.append(record);
+            }
+        }
+    }
+
+    return listResult;
+}
+
+QList<XADDR> XELF::_expandRelr(qint64 nOffset, qint64 nSize, bool bIs64, bool bIsBigEndian, PDSTRUCT *pPdStruct)
+{
+    QList<XADDR> listResult;
+    QList<qint64> listWordOffsets;
+
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+
+    _xelfExpandRelr(this, nOffset, nSize, bIs64, bIsBigEndian, pPdStruct, XELF_MAX_RECORDS, &listResult, &listWordOffsets);
+
+    return listResult;
+}
+
+QMap<quint64, QString> XELF::getRelTypes(quint16 nMachine)
+{
+    return _xelfRelTypes(nMachine, PREFIX_R);
+}
+
+QMap<quint64, QString> XELF::getRelTypesS(quint16 nMachine)
+{
+    return _xelfRelTypes(nMachine, QString());
+}
+
+QString XELF::getRelTypeName(quint16 nMachine, quint32 nType)
+{
+    return _xelfRelTypes(nMachine, PREFIX_R).value(nType);
+}
+
+QList<XELF::SYMBOL_RECORD> XELF::getSymbolRecords(quint32 nSectionType, PDSTRUCT *pPdStruct)
+{
+    QList<SYMBOL_RECORD> listResult;
+
+    QList<XELF_DEF::Elf_Shdr> listSectionHeaders = getElf_ShdrList(-1);
+
+    qint32 nNumberOfSections = listSectionHeaders.count();
+
+    for (qint32 i = 0; (i < nNumberOfSections) && isPdStructNotCanceled(pPdStruct); i++) {
+        if (listSectionHeaders.at(i).sh_type == nSectionType) {
+            listResult.append(getSymbolRecords(&listSectionHeaders, i, pPdStruct));
+        }
+    }
+
+    return listResult;
+}
+
+// Fill the symbol records of one table; shared by the section and the DT_SYMTAB variants
+static void _xelfReadSymbols(XELF *pELF, QList<XELF::SYMBOL_RECORD> *pListResult, qint64 nOffset, qint64 nCount, qint32 nTableIndex, qint64 nStringTableOffset,
+                             qint64 nStringTableSize, qint64 nXIndexOffset, qint64 nXIndexSize, QList<quint16> *pListVersym, QMap<quint32, QString> *pMapVersions,
+                             XBinary::PDSTRUCT *pPdStruct)
+{
+    bool bIs64 = pELF->is64();
+    bool bIsBigEndian = pELF->isBigEndian();
+    qint64 nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+    QByteArray baStringTable = _xelfReadStringTable(pELF, nStringTableOffset, nStringTableSize);
+    bool bStringTableCached = (baStringTable.size() > 0) && (baStringTable.size() == nStringTableSize);
+    _XELF_READ_CACHE symbolCache;
+    _XELF_READ_CACHE xindexCache;
+    _xelfCacheInit(&symbolCache);
+    _xelfCacheInit(&xindexCache);
+
+    for (qint64 i = 0; (i < nCount) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
+        XELF::SYMBOL_RECORD record = {};
+        record.nOffset = nOffset + i * nEntrySize;
+        record.nTableIndex = nTableIndex;
+        record.nIndex = (quint32)i;
+
+        record.nName = (quint32)_xelfCacheRead(pELF, &symbolCache, record.nOffset, 4, bIsBigEndian);
+
+        if (bIs64) {
+            // Elf64_Sym: st_name, st_info, st_other, st_shndx, st_value, st_size
+            record.nInfo = (quint8)_xelfCacheRead(pELF, &symbolCache, record.nOffset + 4, 1, bIsBigEndian);
+            record.nOther = (quint8)_xelfCacheRead(pELF, &symbolCache, record.nOffset + 5, 1, bIsBigEndian);
+            record.nShndx = (quint16)_xelfCacheRead(pELF, &symbolCache, record.nOffset + 6, 2, bIsBigEndian);
+            record.nValue = _xelfCacheRead(pELF, &symbolCache, record.nOffset + 8, 8, bIsBigEndian);
+            record.nSize = _xelfCacheRead(pELF, &symbolCache, record.nOffset + 16, 8, bIsBigEndian);
+        } else {
+            // Elf32_Sym: st_name, st_value, st_size, st_info, st_other, st_shndx
+            record.nValue = _xelfCacheRead(pELF, &symbolCache, record.nOffset + 4, 4, bIsBigEndian);
+            record.nSize = _xelfCacheRead(pELF, &symbolCache, record.nOffset + 8, 4, bIsBigEndian);
+            record.nInfo = (quint8)_xelfCacheRead(pELF, &symbolCache, record.nOffset + 12, 1, bIsBigEndian);
+            record.nOther = (quint8)_xelfCacheRead(pELF, &symbolCache, record.nOffset + 13, 1, bIsBigEndian);
+            record.nShndx = (quint16)_xelfCacheRead(pELF, &symbolCache, record.nOffset + 14, 2, bIsBigEndian);
+        }
+
+        record.nBind = record.nInfo >> 4;
+        record.nType = record.nInfo & 0x0F;
+        record.nVisibility = record.nOther & 0x03;
+        record.nSectionIndex = record.nShndx;
+
+        if (record.nShndx == XELF_DEF::S_SHN_XINDEX) {
+            record.bIsXIndex = true;
+
+            if ((nXIndexOffset >= 0) && ((i * 4 + 4) <= nXIndexSize)) {
+                record.nSectionIndex = (quint32)_xelfCacheRead(pELF, &xindexCache, nXIndexOffset + i * 4, 4, bIsBigEndian);
+            }
+        }
+
+        if ((record.nName != 0) && (record.nName < 0x7FFFFFFF) && (nStringTableOffset >= 0)) {
+            if (bStringTableCached) {
+                record.sName = _xelfStringFromTable(&baStringTable, record.nName);
+            } else {
+                record.sName = pELF->getStringFromIndex(nStringTableOffset, nStringTableSize, (qint32)record.nName);
+            }
+        }
+
+        if (pListVersym && (i < pListVersym->count())) {
+            record.bHasVersion = true;
+            record.nVersym = pListVersym->at((qint32)i);
+            record.bVersionHidden = (record.nVersym & XELF_DEF::S_VERSYM_HIDDEN) != 0;
+
+            quint32 nVersionIndex = record.nVersym & XELF_DEF::S_VERSYM_VERSION;
+
+            if ((nVersionIndex > XELF_DEF::S_VER_NDX_GLOBAL) && pMapVersions) {
+                record.sVersion = pMapVersions->value(nVersionIndex);
+            }
+        }
+
+        pListResult->append(record);
+    }
+}
+
+QList<XELF::SYMBOL_RECORD> XELF::getSymbolRecords(QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, qint32 nSection, PDSTRUCT *pPdStruct)
+{
+    QList<SYMBOL_RECORD> listResult;
+
+    if ((!pListSectionHeaders) || (nSection < 0) || (nSection >= pListSectionHeaders->count())) {
+        return listResult;
+    }
+
+    const XELF_DEF::Elf_Shdr &shdr = pListSectionHeaders->at(nSection);
+
+    if ((shdr.sh_type != XELF_DEF::S_SHT_SYMTAB) && (shdr.sh_type != XELF_DEF::S_SHT_DYNSYM)) {
+        return listResult;
+    }
+
+    bool bIs64 = is64();
+    qint64 nTotalSize = getSize();
+    qint64 nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+    qint32 nNumberOfSections = pListSectionHeaders->count();
+
+    qint64 nOffset = (qint64)shdr.sh_offset;
+    qint64 nCount = qMin(_xelfClampSize(nOffset, (qint64)shdr.sh_size, nTotalSize) / nEntrySize, (qint64)XELF_MAX_RECORDS);
+
+    qint64 nStringTableOffset = -1;
+    qint64 nStringTableSize = 0;
+
+    if (shdr.sh_link < (quint32)nNumberOfSections) {
+        const XELF_DEF::Elf_Shdr &strShdr = pListSectionHeaders->at((qint32)shdr.sh_link);
+        nStringTableOffset = (qint64)strShdr.sh_offset;
+        nStringTableSize = _xelfClampSize(nStringTableOffset, (qint64)strShdr.sh_size, nTotalSize);
+    }
+
+    qint64 nXIndexOffset = -1;
+    qint64 nXIndexSize = 0;
+    qint32 nVersymSection = -1;
+    qint32 nVerdefSection = -1;
+    qint32 nVerneedSection = -1;
+
+    for (qint32 i = 0; i < nNumberOfSections; i++) {
+        const XELF_DEF::Elf_Shdr &other = pListSectionHeaders->at(i);
+
+        if ((other.sh_type == XELF_DEF::S_SHT_SYMTAB_SHNDX) && (other.sh_link == (quint32)nSection) && (nXIndexOffset == -1)) {
+            nXIndexOffset = (qint64)other.sh_offset;
+            nXIndexSize = _xelfClampSize(nXIndexOffset, (qint64)other.sh_size, nTotalSize);
+        } else if ((other.sh_type == XELF_DEF::S_SHT_GNU_versym) && (other.sh_link == (quint32)nSection) && (nVersymSection == -1)) {
+            nVersymSection = i;
+        } else if ((other.sh_type == XELF_DEF::S_SHT_GNU_verdef) && (nVerdefSection == -1)) {
+            nVerdefSection = i;
+        } else if ((other.sh_type == XELF_DEF::S_SHT_GNU_verneed) && (nVerneedSection == -1)) {
+            nVerneedSection = i;
+        }
+    }
+
+    QList<quint16> listVersym;
+    QMap<quint32, QString> mapVersions;
+    bool bVersions = false;
+
+    if (nVersymSection != -1) {
+        const XELF_DEF::Elf_Shdr &versymShdr = pListSectionHeaders->at(nVersymSection);
+        qint64 nVersymOffset = (qint64)versymShdr.sh_offset;
+        listVersym = _getVersymList(nVersymOffset, _xelfClampSize(nVersymOffset, (qint64)versymShdr.sh_size, nTotalSize) / 2, pPdStruct);
+        bVersions = true;
+
+        QList<VERDEF_RECORD> listVerdefs;
+        QList<VERNEED_RECORD> listVerneeds;
+
+        for (qint32 nPass = 0; nPass < 2; nPass++) {
+            qint32 nIndex = (nPass == 0) ? nVerdefSection : nVerneedSection;
+
+            if (nIndex == -1) {
+                continue;
+            }
+
+            const XELF_DEF::Elf_Shdr &verShdr = pListSectionHeaders->at(nIndex);
+            qint64 nVerStrOffset = -1;
+            qint64 nVerStrSize = 0;
+
+            if (verShdr.sh_link < (quint32)nNumberOfSections) {
+                const XELF_DEF::Elf_Shdr &strShdr = pListSectionHeaders->at((qint32)verShdr.sh_link);
+                nVerStrOffset = (qint64)strShdr.sh_offset;
+                nVerStrSize = _xelfClampSize(nVerStrOffset, (qint64)strShdr.sh_size, nTotalSize);
+            }
+
+            if (nPass == 0) {
+                listVerdefs = _getVerdefRecords((qint64)verShdr.sh_offset, (qint64)verShdr.sh_size, verShdr.sh_info, nVerStrOffset, nVerStrSize, pPdStruct);
+            } else {
+                listVerneeds = _getVerneedRecords((qint64)verShdr.sh_offset, (qint64)verShdr.sh_size, verShdr.sh_info, nVerStrOffset, nVerStrSize, pPdStruct);
+            }
+        }
+
+        mapVersions = getVersionNames(&listVerdefs, &listVerneeds);
+    }
+
+    _xelfReadSymbols(this, &listResult, nOffset, nCount, nSection, nStringTableOffset, nStringTableSize, nXIndexOffset, nXIndexSize, bVersions ? &listVersym : nullptr,
+                     &mapVersions, pPdStruct);
+
+    return listResult;
+}
+
+QList<XELF::SYMBOL_RECORD> XELF::getDynamicSymbolRecords(PDSTRUCT *pPdStruct)
+{
+    _MEMORY_MAP memoryMap = getMemoryMap(MAPMODE_UNKNOWN, pPdStruct);
+    QList<XELF_DEF::Elf_Phdr> listProgramHeaders = getElf_PhdrList(-1);
+    QList<TAG_STRUCT> listTagStructs = getTagStructs(&listProgramHeaders, &memoryMap);
+
+    return getDynamicSymbolRecords(&memoryMap, &listTagStructs, pPdStruct);
+}
+
+QList<XELF::SYMBOL_RECORD> XELF::getDynamicSymbolRecords(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, PDSTRUCT *pPdStruct)
+{
+    QList<SYMBOL_RECORD> listResult;
+
+    if ((!pMemoryMap) || (!pListTagStructs)) {
+        return listResult;
+    }
+
+    bool bIs64 = is64();
+    qint64 nTotalSize = getSize();
+    qint64 nEntrySize = bIs64 ? (qint64)sizeof(XELF_DEF::Elf64_Sym) : (qint64)sizeof(XELF_DEF::Elf32_Sym);
+
+    qint64 nOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_SYMTAB, bIs64);
+
+    if (nOffset < 0) {
+        return listResult;
+    }
+
+    qint64 nCount = getDynamicSymbolCount(pMemoryMap, pListTagStructs, pPdStruct);
+    nCount = qMin(nCount, _xelfClampSize(nOffset, nTotalSize, nTotalSize) / nEntrySize);
+
+    qint64 nStringTableOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_STRTAB, bIs64);
+    qint64 nStringTableSize = _xelfClampSize(nStringTableOffset, _xelfTagValue(pListTagStructs, XELF_DEF::S_DT_STRSZ, bIs64, 0), nTotalSize);
+
+    QList<quint16> listVersym;
+    QMap<quint32, QString> mapVersions;
+    bool bVersions = false;
+
+    qint64 nVersymOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_VERSYM, bIs64);
+
+    if (nVersymOffset >= 0) {
+        listVersym = _getVersymList(nVersymOffset, nCount, pPdStruct);
+        bVersions = true;
+
+        QList<VERDEF_RECORD> listVerdefs;
+        QList<VERNEED_RECORD> listVerneeds;
+
+        qint64 nVerdefOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_VERDEF, bIs64);
+        qint64 nVerneedOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_VERNEED, bIs64);
+
+        if (nVerdefOffset >= 0) {
+            listVerdefs = _getVerdefRecords(nVerdefOffset, nTotalSize, (quint32)_xelfTagValue(pListTagStructs, XELF_DEF::S_DT_VERDEFNUM, bIs64, 0), nStringTableOffset,
+                                            nStringTableSize, pPdStruct);
+        }
+
+        if (nVerneedOffset >= 0) {
+            listVerneeds = _getVerneedRecords(nVerneedOffset, nTotalSize, (quint32)_xelfTagValue(pListTagStructs, XELF_DEF::S_DT_VERNEEDNUM, bIs64, 0),
+                                              nStringTableOffset, nStringTableSize, pPdStruct);
+        }
+
+        mapVersions = getVersionNames(&listVerdefs, &listVerneeds);
+    }
+
+    _xelfReadSymbols(this, &listResult, nOffset, nCount, -1, nStringTableOffset, nStringTableSize, -1, 0, bVersions ? &listVersym : nullptr, &mapVersions, pPdStruct);
+
+    return listResult;
+}
+
+qint64 XELF::getDynamicSymbolCount(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, PDSTRUCT *pPdStruct)
+{
+    qint64 nResult = 0;
+
+    if ((!pMemoryMap) || (!pListTagStructs)) {
+        return nResult;
+    }
+
+    bool bIs64 = is64();
+    bool bIsBigEndian = isBigEndian();
+
+    qint64 nHashOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_HASH, bIs64);
+    qint64 nGnuHashOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_GNU_HASH, bIs64);
+
+    if ((nHashOffset >= 0) && checkOffsetSize(nHashOffset, 8)) {
+        // DT_HASH: nbucket, nchain; nchain == number of symbols
+        nResult = read_uint32(nHashOffset + 4, bIsBigEndian);
+    } else if ((nGnuHashOffset >= 0) && checkOffsetSize(nGnuHashOffset, 16)) {
+        quint32 nNumberOfBuckets = read_uint32(nGnuHashOffset + 0, bIsBigEndian);
+        quint32 nSymOffset = read_uint32(nGnuHashOffset + 4, bIsBigEndian);
+        quint32 nBloomSize = read_uint32(nGnuHashOffset + 8, bIsBigEndian);
+
+        qint64 nBucketsOffset = nGnuHashOffset + 16 + (qint64)nBloomSize * (bIs64 ? 8 : 4);
+
+        if (checkOffsetSize(nBucketsOffset, (qint64)nNumberOfBuckets * 4)) {
+            qint64 nChainsOffset = nBucketsOffset + (qint64)nNumberOfBuckets * 4;
+            quint32 nMaxIndex = 0;
+
+            for (quint32 i = 0; (i < nNumberOfBuckets) && isPdStructNotCanceled(pPdStruct); i++) {
+                nMaxIndex = qMax(nMaxIndex, read_uint32(nBucketsOffset + (qint64)i * 4, bIsBigEndian));
+            }
+
+            if (nMaxIndex < nSymOffset) {
+                nResult = nSymOffset;
+            } else {
+                qint64 nIndex = nMaxIndex;
+                qint64 nTotalSize = getSize();
+
+                // Walk the last chain until the end bit; stops at the end of the device
+                while (isPdStructNotCanceled(pPdStruct)) {
+                    qint64 nChainOffset = nChainsOffset + (nIndex - (qint64)nSymOffset) * 4;
+
+                    if ((nChainOffset < 0) || ((nChainOffset + 4) > nTotalSize)) {
+                        break;
+                    }
+
+                    quint32 nHash = read_uint32(nChainOffset, bIsBigEndian);
+                    nIndex++;
+
+                    if (nHash & 1) {
+                        break;
+                    }
+                }
+
+                nResult = nIndex;
+            }
+        }
+    }
+
+    return qMin(nResult, (qint64)XELF_MAX_RECORDS);
+}
+
+QList<XELF::VERDEF_RECORD> XELF::getVerdefRecords(PDSTRUCT *pPdStruct)
+{
+    QList<VERDEF_RECORD> listResult;
+
+    QList<XELF_DEF::Elf_Shdr> listSectionHeaders = getElf_ShdrList(-1);
+    qint32 nNumberOfSections = listSectionHeaders.count();
+    qint64 nTotalSize = getSize();
+    bool bFound = false;
+
+    for (qint32 i = 0; i < nNumberOfSections; i++) {
+        const XELF_DEF::Elf_Shdr &shdr = listSectionHeaders.at(i);
+
+        if (shdr.sh_type == XELF_DEF::S_SHT_GNU_verdef) {
+            qint64 nStringTableOffset = -1;
+            qint64 nStringTableSize = 0;
+
+            if (shdr.sh_link < (quint32)nNumberOfSections) {
+                nStringTableOffset = (qint64)listSectionHeaders.at((qint32)shdr.sh_link).sh_offset;
+                nStringTableSize = _xelfClampSize(nStringTableOffset, (qint64)listSectionHeaders.at((qint32)shdr.sh_link).sh_size, nTotalSize);
+            }
+
+            listResult = _getVerdefRecords((qint64)shdr.sh_offset, (qint64)shdr.sh_size, shdr.sh_info, nStringTableOffset, nStringTableSize, pPdStruct);
+            bFound = true;
+            break;
+        }
+    }
+
+    if (!bFound) {
+        bool bIs64 = is64();
+        _MEMORY_MAP memoryMap = getMemoryMap(MAPMODE_UNKNOWN, pPdStruct);
+        QList<XELF_DEF::Elf_Phdr> listProgramHeaders = getElf_PhdrList(-1);
+        QList<TAG_STRUCT> listTagStructs = getTagStructs(&listProgramHeaders, &memoryMap);
+
+        qint64 nOffset = _xelfTagOffset(this, &memoryMap, &listTagStructs, XELF_DEF::S_DT_VERDEF, bIs64);
+
+        if (nOffset >= 0) {
+            qint64 nStringTableOffset = _xelfTagOffset(this, &memoryMap, &listTagStructs, XELF_DEF::S_DT_STRTAB, bIs64);
+            qint64 nStringTableSize = _xelfClampSize(nStringTableOffset, _xelfTagValue(&listTagStructs, XELF_DEF::S_DT_STRSZ, bIs64, 0), nTotalSize);
+
+            listResult = _getVerdefRecords(nOffset, nTotalSize, (quint32)_xelfTagValue(&listTagStructs, XELF_DEF::S_DT_VERDEFNUM, bIs64, 0), nStringTableOffset,
+                                           nStringTableSize, pPdStruct);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XELF::VERNEED_RECORD> XELF::getVerneedRecords(PDSTRUCT *pPdStruct)
+{
+    QList<VERNEED_RECORD> listResult;
+
+    QList<XELF_DEF::Elf_Shdr> listSectionHeaders = getElf_ShdrList(-1);
+    qint32 nNumberOfSections = listSectionHeaders.count();
+    qint64 nTotalSize = getSize();
+    bool bFound = false;
+
+    for (qint32 i = 0; i < nNumberOfSections; i++) {
+        const XELF_DEF::Elf_Shdr &shdr = listSectionHeaders.at(i);
+
+        if (shdr.sh_type == XELF_DEF::S_SHT_GNU_verneed) {
+            qint64 nStringTableOffset = -1;
+            qint64 nStringTableSize = 0;
+
+            if (shdr.sh_link < (quint32)nNumberOfSections) {
+                nStringTableOffset = (qint64)listSectionHeaders.at((qint32)shdr.sh_link).sh_offset;
+                nStringTableSize = _xelfClampSize(nStringTableOffset, (qint64)listSectionHeaders.at((qint32)shdr.sh_link).sh_size, nTotalSize);
+            }
+
+            listResult = _getVerneedRecords((qint64)shdr.sh_offset, (qint64)shdr.sh_size, shdr.sh_info, nStringTableOffset, nStringTableSize, pPdStruct);
+            bFound = true;
+            break;
+        }
+    }
+
+    if (!bFound) {
+        bool bIs64 = is64();
+        _MEMORY_MAP memoryMap = getMemoryMap(MAPMODE_UNKNOWN, pPdStruct);
+        QList<XELF_DEF::Elf_Phdr> listProgramHeaders = getElf_PhdrList(-1);
+        QList<TAG_STRUCT> listTagStructs = getTagStructs(&listProgramHeaders, &memoryMap);
+
+        qint64 nOffset = _xelfTagOffset(this, &memoryMap, &listTagStructs, XELF_DEF::S_DT_VERNEED, bIs64);
+
+        if (nOffset >= 0) {
+            qint64 nStringTableOffset = _xelfTagOffset(this, &memoryMap, &listTagStructs, XELF_DEF::S_DT_STRTAB, bIs64);
+            qint64 nStringTableSize = _xelfClampSize(nStringTableOffset, _xelfTagValue(&listTagStructs, XELF_DEF::S_DT_STRSZ, bIs64, 0), nTotalSize);
+
+            listResult = _getVerneedRecords(nOffset, nTotalSize, (quint32)_xelfTagValue(&listTagStructs, XELF_DEF::S_DT_VERNEEDNUM, bIs64, 0), nStringTableOffset,
+                                            nStringTableSize, pPdStruct);
+        }
+    }
+
+    return listResult;
+}
+
+QList<quint16> XELF::getVersymList(PDSTRUCT *pPdStruct)
+{
+    QList<quint16> listResult;
+
+    QList<XELF_DEF::Elf_Shdr> listSectionHeaders = getElf_ShdrList(-1);
+    qint32 nNumberOfSections = listSectionHeaders.count();
+    bool bFound = false;
+
+    for (qint32 i = 0; i < nNumberOfSections; i++) {
+        const XELF_DEF::Elf_Shdr &shdr = listSectionHeaders.at(i);
+
+        if (shdr.sh_type == XELF_DEF::S_SHT_GNU_versym) {
+            qint64 nOffset = (qint64)shdr.sh_offset;
+            listResult = _getVersymList(nOffset, _xelfClampSize(nOffset, (qint64)shdr.sh_size, getSize()) / 2, pPdStruct);
+            bFound = true;
+            break;
+        }
+    }
+
+    if (!bFound) {
+        bool bIs64 = is64();
+        _MEMORY_MAP memoryMap = getMemoryMap(MAPMODE_UNKNOWN, pPdStruct);
+        QList<XELF_DEF::Elf_Phdr> listProgramHeaders = getElf_PhdrList(-1);
+        QList<TAG_STRUCT> listTagStructs = getTagStructs(&listProgramHeaders, &memoryMap);
+
+        qint64 nOffset = _xelfTagOffset(this, &memoryMap, &listTagStructs, XELF_DEF::S_DT_VERSYM, bIs64);
+
+        if (nOffset >= 0) {
+            listResult = _getVersymList(nOffset, getDynamicSymbolCount(&memoryMap, &listTagStructs, pPdStruct), pPdStruct);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XELF::VERDEF_RECORD> XELF::_getVerdefRecords(qint64 nOffset, qint64 nSize, quint32 nCount, qint64 nStringTableOffset, qint64 nStringTableSize,
+                                                   PDSTRUCT *pPdStruct)
+{
+    QList<VERDEF_RECORD> listResult;
+
+    bool bIsBigEndian = isBigEndian();
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+    nCount = qMin(nCount, (quint32)0x10000);
+
+    qint64 nPos = 0;
+
+    for (quint32 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        if ((nPos < 0) || ((nPos + 20) > nSize)) {
+            break;
+        }
+
+        VERDEF_RECORD record = {};
+        record.nOffset = nOffset + nPos;
+        record.verdef.vd_version = read_uint16(record.nOffset + 0, bIsBigEndian);
+        record.verdef.vd_flags = read_uint16(record.nOffset + 2, bIsBigEndian);
+        record.verdef.vd_ndx = read_uint16(record.nOffset + 4, bIsBigEndian);
+        record.verdef.vd_cnt = read_uint16(record.nOffset + 6, bIsBigEndian);
+        record.verdef.vd_hash = read_uint32(record.nOffset + 8, bIsBigEndian);
+        record.verdef.vd_aux = read_uint32(record.nOffset + 12, bIsBigEndian);
+        record.verdef.vd_next = read_uint32(record.nOffset + 16, bIsBigEndian);
+
+        qint64 nAuxPos = nPos + (qint64)record.verdef.vd_aux;
+
+        for (quint32 j = 0; (j < record.verdef.vd_cnt) && (j < 0x100); j++) {
+            if ((nAuxPos + 8) > nSize) {
+                break;
+            }
+
+            quint32 nName = read_uint32(nOffset + nAuxPos + 0, bIsBigEndian);
+            quint32 nNext = read_uint32(nOffset + nAuxPos + 4, bIsBigEndian);
+
+            QString sName;
+
+            if ((nName < 0x7FFFFFFF) && (nStringTableOffset >= 0)) {
+                sName = getStringFromIndex(nStringTableOffset, nStringTableSize, (qint32)nName);
+            }
+
+            record.listNames.append(sName);
+
+            if (nNext == 0) {
+                break;
+            }
+
+            nAuxPos += nNext;
+        }
+
+        listResult.append(record);
+
+        if (record.verdef.vd_next == 0) {
+            break;
+        }
+
+        nPos += record.verdef.vd_next;
+    }
+
+    return listResult;
+}
+
+QList<XELF::VERNEED_RECORD> XELF::_getVerneedRecords(qint64 nOffset, qint64 nSize, quint32 nCount, qint64 nStringTableOffset, qint64 nStringTableSize,
+                                                     PDSTRUCT *pPdStruct)
+{
+    QList<VERNEED_RECORD> listResult;
+
+    bool bIsBigEndian = isBigEndian();
+    nSize = _xelfClampSize(nOffset, nSize, getSize());
+    nCount = qMin(nCount, (quint32)0x10000);
+
+    qint64 nPos = 0;
+
+    for (quint32 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        if ((nPos < 0) || ((nPos + 16) > nSize)) {
+            break;
+        }
+
+        VERNEED_RECORD record = {};
+        record.nOffset = nOffset + nPos;
+        record.verneed.vn_version = read_uint16(record.nOffset + 0, bIsBigEndian);
+        record.verneed.vn_cnt = read_uint16(record.nOffset + 2, bIsBigEndian);
+        record.verneed.vn_file = read_uint32(record.nOffset + 4, bIsBigEndian);
+        record.verneed.vn_aux = read_uint32(record.nOffset + 8, bIsBigEndian);
+        record.verneed.vn_next = read_uint32(record.nOffset + 12, bIsBigEndian);
+
+        if ((record.verneed.vn_file < 0x7FFFFFFF) && (nStringTableOffset >= 0)) {
+            record.sFile = getStringFromIndex(nStringTableOffset, nStringTableSize, (qint32)record.verneed.vn_file);
+        }
+
+        qint64 nAuxPos = nPos + (qint64)record.verneed.vn_aux;
+
+        for (quint32 j = 0; (j < record.verneed.vn_cnt) && (j < 0x1000); j++) {
+            if ((nAuxPos + 16) > nSize) {
+                break;
+            }
+
+            VERNAUX_RECORD aux = {};
+            aux.nOffset = nOffset + nAuxPos;
+            aux.vernaux.vna_hash = read_uint32(aux.nOffset + 0, bIsBigEndian);
+            aux.vernaux.vna_flags = read_uint16(aux.nOffset + 4, bIsBigEndian);
+            aux.vernaux.vna_other = read_uint16(aux.nOffset + 6, bIsBigEndian);
+            aux.vernaux.vna_name = read_uint32(aux.nOffset + 8, bIsBigEndian);
+            aux.vernaux.vna_next = read_uint32(aux.nOffset + 12, bIsBigEndian);
+
+            if ((aux.vernaux.vna_name < 0x7FFFFFFF) && (nStringTableOffset >= 0)) {
+                aux.sName = getStringFromIndex(nStringTableOffset, nStringTableSize, (qint32)aux.vernaux.vna_name);
+            }
+
+            record.listAux.append(aux);
+
+            if (aux.vernaux.vna_next == 0) {
+                break;
+            }
+
+            nAuxPos += aux.vernaux.vna_next;
+        }
+
+        listResult.append(record);
+
+        if (record.verneed.vn_next == 0) {
+            break;
+        }
+
+        nPos += record.verneed.vn_next;
+    }
+
+    return listResult;
+}
+
+QList<quint16> XELF::_getVersymList(qint64 nOffset, qint64 nCount, PDSTRUCT *pPdStruct)
+{
+    QList<quint16> listResult;
+
+    bool bIsBigEndian = isBigEndian();
+    nCount = qMin(nCount, _xelfClampSize(nOffset, nCount * 2, getSize()) / 2);
+    nCount = qMin(nCount, (qint64)XELF_MAX_RECORDS);
+
+    for (qint64 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        listResult.append(read_uint16(nOffset + i * 2, bIsBigEndian));
+    }
+
+    return listResult;
+}
+
+QMap<quint32, QString> XELF::getVersionNames(QList<VERDEF_RECORD> *pListVerdefs, QList<VERNEED_RECORD> *pListVerneeds)
+{
+    QMap<quint32, QString> mapResult;
+
+    if (pListVerdefs) {
+        qint32 nNumberOfRecords = pListVerdefs->count();
+
+        for (qint32 i = 0; i < nNumberOfRecords; i++) {
+            const VERDEF_RECORD &record = pListVerdefs->at(i);
+
+            if (record.listNames.count()) {
+                mapResult.insert(record.verdef.vd_ndx, record.listNames.at(0));
+            }
+        }
+    }
+
+    if (pListVerneeds) {
+        qint32 nNumberOfRecords = pListVerneeds->count();
+
+        for (qint32 i = 0; i < nNumberOfRecords; i++) {
+            const VERNEED_RECORD &record = pListVerneeds->at(i);
+            qint32 nNumberOfAux = record.listAux.count();
+
+            for (qint32 j = 0; j < nNumberOfAux; j++) {
+                mapResult.insert(record.listAux.at(j).vernaux.vna_other & XELF_DEF::S_VERSYM_VERSION, record.listAux.at(j).sName);
+            }
+        }
+    }
+
+    return mapResult;
+}
+
+QMap<quint64, QString> XELF::getStVisibilitiesS()
+{
+    return XBinary::XIDSTRING_createMap(_TABLE_XELF_StVisibilities, sizeof(_TABLE_XELF_StVisibilities) / sizeof(XBinary::XIDSTRING));
+}
+
+QList<XELF::TAG_STRUCT> XELF::getTagStructsFromSections(QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, PDSTRUCT *pPdStruct)
+{
+    QList<TAG_STRUCT> listResult;
+
+    if (!pListSectionHeaders) {
+        return listResult;
+    }
+
+    bool bIs64 = is64();
+    bool bIsBigEndian = isBigEndian();
+    qint64 nTotalSize = getSize();
+
+    qint32 nNumberOfSections = pListSectionHeaders->count();
+
+    for (qint32 i = 0; (i < nNumberOfSections) && isPdStructNotCanceled(pPdStruct); i++) {
+        const XELF_DEF::Elf_Shdr &shdr = pListSectionHeaders->at(i);
+
+        if (shdr.sh_type == XELF_DEF::S_SHT_DYNAMIC) {
+            qint64 nOffset = (qint64)shdr.sh_offset;
+            qint64 nSize = _xelfClampSize(nOffset, (qint64)shdr.sh_size, nTotalSize);
+
+            if (nSize > 0) {
+                listResult.append(_getTagStructs(nOffset, nSize, bIs64, bIsBigEndian));
+            }
+        }
+    }
+
+    return listResult;
+}
+
+QList<XELF::DYNAMIC_RECORD> XELF::getDynamicRecords(PDSTRUCT *pPdStruct)
+{
+    _MEMORY_MAP memoryMap = getMemoryMap(MAPMODE_UNKNOWN, pPdStruct);
+    QList<XELF_DEF::Elf_Phdr> listProgramHeaders = getElf_PhdrList(-1);
+    QList<TAG_STRUCT> listTagStructs = getTagStructs(&listProgramHeaders, &memoryMap);
+
+    qint64 nStringTableOffset = -1;
+    qint64 nStringTableSize = 0;
+
+    if (listTagStructs.isEmpty()) {
+        // No usable PT_DYNAMIC: fall back to SHT_DYNAMIC and its linked string table
+        QList<XELF_DEF::Elf_Shdr> listSectionHeaders = getElf_ShdrList(-1);
+        listTagStructs = getTagStructsFromSections(&listSectionHeaders, pPdStruct);
+
+        qint32 nNumberOfSections = listSectionHeaders.count();
+
+        for (qint32 i = 0; i < nNumberOfSections; i++) {
+            const XELF_DEF::Elf_Shdr &shdr = listSectionHeaders.at(i);
+
+            if ((shdr.sh_type == XELF_DEF::S_SHT_DYNAMIC) && (shdr.sh_link < (quint32)nNumberOfSections)) {
+                nStringTableOffset = (qint64)listSectionHeaders.at((qint32)shdr.sh_link).sh_offset;
+                nStringTableSize = _xelfClampSize(nStringTableOffset, (qint64)listSectionHeaders.at((qint32)shdr.sh_link).sh_size, getSize());
+                break;
+            }
+        }
+    }
+
+    return getDynamicRecords(&memoryMap, &listTagStructs, nStringTableOffset, nStringTableSize, pPdStruct);
+}
+
+QList<XELF::DYNAMIC_RECORD> XELF::getDynamicRecords(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, qint64 nStringTableOffset, qint64 nStringTableSize,
+                                                    PDSTRUCT *pPdStruct)
+{
+    QList<DYNAMIC_RECORD> listResult;
+
+    if ((!pMemoryMap) || (!pListTagStructs)) {
+        return listResult;
+    }
+
+    bool bIs64 = is64();
+    quint16 nMachine = getHdr().e_machine;
+    qint64 nTotalSize = getSize();
+
+    // DT_STRTAB / DT_STRSZ win when they resolve inside the file
+    {
+        qint64 nOffset = _xelfTagOffset(this, pMemoryMap, pListTagStructs, XELF_DEF::S_DT_STRTAB, bIs64);
+        qint64 nSize = _xelfClampSize(nOffset, _xelfTagValue(pListTagStructs, XELF_DEF::S_DT_STRSZ, bIs64, 0), nTotalSize);
+
+        if (nSize > 0) {
+            nStringTableOffset = nOffset;
+            nStringTableSize = nSize;
+        }
+    }
+
+    qint32 nNumberOfTags = pListTagStructs->count();
+
+    for (qint32 i = 0; (i < nNumberOfTags) && isPdStructNotCanceled(pPdStruct); i++) {
+        const TAG_STRUCT &tagStruct = pListTagStructs->at(i);
+
+        DYNAMIC_RECORD record = {};
+        record.nOffset = tagStruct.nOffset;
+
+        if (bIs64) {
+            record.nTag = tagStruct.nTag;
+            record.nValue = (quint64)tagStruct.nValue;
+        } else {
+            record.nTag = (qint64)(quint32)tagStruct.nTag;
+            record.nValue = (quint32)tagStruct.nValue;
+        }
+
+        record.sTagName = getDynamicTagName(record.nTag, nMachine);
+        record.bIsString = isDynamicTagString(record.nTag);
+
+        if (record.bIsString && (nStringTableOffset >= 0) && (record.nValue < (quint64)nStringTableSize)) {
+            record.sString = getStringFromIndex(nStringTableOffset, nStringTableSize, (qint32)record.nValue);
+        }
+
+        listResult.append(record);
+    }
+
+    return listResult;
+}
+
+QString XELF::getDynamicTagName(qint64 nTag, quint16 nMachine)
+{
+    QString sResult;
+
+    XBinary::XIDSTRING *pArchTable = nullptr;
+    qint32 nArchCount = 0;
+
+    if (nMachine == XELF_DEF::S_EM_MIPS) {
+        qint32 nFixCount = sizeof(_TABLE_XELF_DynamicTags_Ext_MIPS) / sizeof(XBinary::XIDSTRING);
+
+        for (qint32 i = 0; i < nFixCount; i++) {
+            if ((qint64)_TABLE_XELF_DynamicTags_Ext_MIPS[i].nID == nTag) {
+                sResult = PREFIX_DT + "_" + _TABLE_XELF_DynamicTags_Ext_MIPS[i].sString;
+                break;
+            }
+        }
+
+        pArchTable = _TABLE_XELF_DynamicTags_MIPS;
+        nArchCount = sizeof(_TABLE_XELF_DynamicTags_MIPS) / sizeof(XBinary::XIDSTRING) - 1;  // without the MIPS_NUM count entry
+    } else if (nMachine == XELF_DEF::S_EM_AARCH64) {
+        pArchTable = _TABLE_XELF_DynamicTags_Ext_AARCH64;
+        nArchCount = sizeof(_TABLE_XELF_DynamicTags_Ext_AARCH64) / sizeof(XBinary::XIDSTRING);
+    } else if (nMachine == XELF_DEF::S_EM_PPC) {
+        pArchTable = _TABLE_XELF_DynamicTags_Ext_PPC;
+        nArchCount = sizeof(_TABLE_XELF_DynamicTags_Ext_PPC) / sizeof(XBinary::XIDSTRING);
+    } else if (nMachine == XELF_DEF::S_EM_PPC64) {
+        pArchTable = _TABLE_XELF_DynamicTags_Ext_PPC64;
+        nArchCount = sizeof(_TABLE_XELF_DynamicTags_Ext_PPC64) / sizeof(XBinary::XIDSTRING);
+    } else if (nMachine == XELF_DEF::S_EM_RISCV) {
+        pArchTable = _TABLE_XELF_DynamicTags_Ext_RISCV;
+        nArchCount = sizeof(_TABLE_XELF_DynamicTags_Ext_RISCV) / sizeof(XBinary::XIDSTRING);
+    } else if ((nMachine == XELF_DEF::S_EM_SPARC) || (nMachine == XELF_DEF::S_EM_SPARC32PLUS) || (nMachine == XELF_DEF::S_EM_SPARCV9)) {
+        pArchTable = _TABLE_XELF_DynamicTags_SPARC;
+        nArchCount = sizeof(_TABLE_XELF_DynamicTags_SPARC) / sizeof(XBinary::XIDSTRING);
+    }
+
+    for (qint32 i = 0; (i < nArchCount) && sResult.isEmpty(); i++) {
+        if ((qint64)pArchTable[i].nID == nTag) {
+            sResult = PREFIX_DT + "_" + pArchTable[i].sString;
+            break;
+        }
+    }
+
+    if (sResult.isEmpty()) {
+        qint32 nCount = sizeof(_TABLE_XELF_DynamicTags_Ext) / sizeof(XBinary::XIDSTRING);
+
+        for (qint32 i = 0; i < nCount; i++) {
+            if ((qint64)_TABLE_XELF_DynamicTags_Ext[i].nID == nTag) {
+                sResult = PREFIX_DT + "_" + _TABLE_XELF_DynamicTags_Ext[i].sString;
+                break;
+            }
+        }
+    }
+
+    return sResult;
+}
+
+bool XELF::isDynamicTagString(qint64 nTag)
+{
+    return (nTag == XELF_DEF::S_DT_NEEDED) || (nTag == XELF_DEF::S_DT_SONAME) || (nTag == XELF_DEF::S_DT_RPATH) || (nTag == XELF_DEF::S_DT_RUNPATH) ||
+           (nTag == 0x6ffffefa) || (nTag == XELF_DEF::S_DT_DEPAUDIT) || (nTag == XELF_DEF::S_DT_AUDIT) || (nTag == XELF_DEF::S_DT_AUXILIARY) ||
+           (nTag == XELF_DEF::S_DT_FILTER);
 }

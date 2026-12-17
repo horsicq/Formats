@@ -60,6 +60,109 @@ const XMACH::COMMAND_RECORD *xmachFindCommandRecord(quint32 nCommandID, qint32 n
 
     return pResult;
 }
+
+// Readers over an in-memory linkedit blob. Every read is bounded by the blob; a value that
+// does not fit (ULEB/SLEB longer than 10 bytes or with bits beyond 64) fails.
+bool xmachReadUleb(const QByteArray &baData, qint64 *pnPos, quint64 *pnValue)
+{
+    quint64 nResult = 0;
+    quint32 nShift = 0;
+    qint64 nPos = *pnPos;
+    qint64 nSize = baData.size();
+    const char *pData = baData.constData();
+
+    for (qint32 i = 0; i < 10; i++) {
+        if (nPos >= nSize) {
+            return false;
+        }
+
+        quint8 nByte = (quint8)pData[nPos++];
+
+        if ((i == 9) && (((nByte & 0x7F) > 1) || (nByte & 0x80))) {
+            return false;
+        }
+
+        nResult |= ((quint64)(nByte & 0x7F) << nShift);
+        nShift += 7;
+
+        if ((nByte & 0x80) == 0) {
+            *pnPos = nPos;
+            *pnValue = nResult;
+
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool xmachReadSleb(const QByteArray &baData, qint64 *pnPos, qint64 *pnValue)
+{
+    quint64 nResult = 0;
+    quint32 nShift = 0;
+    qint64 nPos = *pnPos;
+    qint64 nSize = baData.size();
+    const char *pData = baData.constData();
+
+    for (qint32 i = 0; i < 10; i++) {
+        if (nPos >= nSize) {
+            return false;
+        }
+
+        quint8 nByte = (quint8)pData[nPos++];
+
+        nResult |= ((quint64)(nByte & 0x7F) << nShift);
+        nShift += 7;
+
+        if ((nByte & 0x80) == 0) {
+            if ((nShift < 64) && (nByte & 0x40)) {
+                nResult |= ((~(quint64)0) << nShift);
+            }
+
+            *pnPos = nPos;
+            *pnValue = (qint64)nResult;
+
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool xmachReadCString(const QByteArray &baData, qint64 *pnPos, qint64 nLimit, QString *psValue)
+{
+    qint64 nPos = *pnPos;
+    qint64 nEnd = qMin(nLimit, (qint64)baData.size());
+    const char *pData = baData.constData();
+
+    for (qint64 i = nPos; i < nEnd; i++) {
+        if (pData[i] == 0) {
+            *psValue = QString::fromUtf8(pData + nPos, (qint32)(i - nPos));
+            *pnPos = i + 1;
+
+            return true;
+        }
+    }
+
+    return false;
+}
+
+const qint32 XMACH_MAX_RECORDS = 0x100000;
+
+// Number of nRecordSize-byte records starting at nOffset that lie inside the file, at most nCount.
+qint32 _getFittingRecordCount(XBinary *pBinary, qint64 nOffset, quint32 nCount, qint64 nRecordSize)
+{
+    qint64 nResult = 0;
+    qint64 nFileSize = pBinary->getSize();
+
+    if ((nOffset >= 0) && (nOffset < nFileSize) && (nRecordSize > 0)) {
+        nResult = qMin((qint64)nCount, (nFileSize - nOffset) / nRecordSize);
+        nResult = qMin(nResult, (qint64)0x7FFFFFFF);
+    }
+
+    return (qint32)nResult;
+}
+const qint64 XMACH_MAX_BLOB_SIZE = 0x4000000;
 }  // namespace
 
 XBinary::XCONVERT _TABLE_XMACH_STRUCTID[] = {
@@ -1529,7 +1632,7 @@ bool XMACH::isImportPresent()
 
 bool XMACH::isExportPresent()
 {
-    return (get_dyld_info_command().export_size != 0);
+    return (get_dyld_info_command().export_size != 0) || (get_linkedit_data(XMACH_DEF::S_LC_DYLD_EXPORTS_TRIE).datasize != 0);
 }
 
 bool XMACH::isSymbolsPresent()
@@ -1945,7 +2048,7 @@ qint64 XMACH::getAddressOfEntryPoint(XBinary::_MEMORY_MAP *pMemoryMap)
         } else if (nMachine == XMACH_DEF::S_CPU_TYPE_POWERPC) {
             nResult = read_uint32(nOffset + offsetof(XMACH_DEF::ppc_thread_state32_t, srr0), bIsBigEndian);
         } else if (nMachine == XMACH_DEF::S_CPU_TYPE_POWERPC64) {
-            nResult = read_uint32(nOffset + offsetof(XMACH_DEF::ppc_thread_state64_t, srr0), bIsBigEndian);
+            nResult = read_uint64(nOffset + offsetof(XMACH_DEF::ppc_thread_state64_t, srr0), bIsBigEndian);
         } else if (nMachine == XMACH_DEF::S_CPU_TYPE_MC680x0) {
             nResult = read_uint32(nOffset + offsetof(XMACH_DEF::m68k_thread_state32_t, pc), bIsBigEndian);
         }
@@ -2054,7 +2157,7 @@ XBinary::_MEMORY_MAP XMACH::getMemoryMap(MAPMODE mapMode, PDSTRUCT *pPdStruct)
                 quint32 nFlags = 0;
 
                 if (bIs64) {
-                    QString _sSegmentName = QString(listSegmentRecords.at(i).s.segment64.segname);  // TODO Limit
+                    QString _sSegmentName = _getFixedString(listSegmentRecords.at(i).s.segment64.segname, 16);
 
                     sSegmentName = _sSegmentName;
                     nFileOffset = listSegmentRecords.at(i).s.segment64.fileoff;
@@ -2063,7 +2166,7 @@ XBinary::_MEMORY_MAP XMACH::getMemoryMap(MAPMODE mapMode, PDSTRUCT *pPdStruct)
                     nVirtualSize = listSegmentRecords.at(i).s.segment64.vmsize;
                     nFlags = listSegmentRecords.at(i).s.segment64.flags;
                 } else {
-                    QString _sSegmentName = QString(listSegmentRecords.at(i).s.segment32.segname);  // TODO Limit
+                    QString _sSegmentName = _getFixedString(listSegmentRecords.at(i).s.segment32.segname, 16);
 
                     sSegmentName = _sSegmentName;
                     nFileOffset = listSegmentRecords.at(i).s.segment32.fileoff;
@@ -2133,7 +2236,7 @@ XBinary::_MEMORY_MAP XMACH::getMemoryMap(MAPMODE mapMode, PDSTRUCT *pPdStruct)
                 qint64 nVirtualSize = 0;
 
                 if (bIs64) {
-                    QString _sSectiontName = QString(listSections.at(i).s.section64.sectname);  // TODO Limit
+                    QString _sSectiontName = _getFixedString(listSections.at(i).s.section64.sectname, 16);
 
                     sSectionName = _sSectiontName;
                     nFileOffset = listSections.at(i).s.section64.offset;
@@ -2141,7 +2244,7 @@ XBinary::_MEMORY_MAP XMACH::getMemoryMap(MAPMODE mapMode, PDSTRUCT *pPdStruct)
                     nFileSize = listSections.at(i).s.section64.size;
                     nVirtualSize = listSections.at(i).s.section64.size;
                 } else {
-                    QString _sSectiontName = QString(listSections.at(i).s.section32.sectname);  // TODO Limit
+                    QString _sSectiontName = _getFixedString(listSections.at(i).s.section32.sectname, 16);
 
                     sSectionName = _sSectiontName;
                     nFileOffset = listSections.at(i).s.section32.offset;
@@ -2613,6 +2716,9 @@ QList<XMACH::SECTION_RECORD> XMACH::getSectionRecords(QList<XMACH::COMMAND_RECOR
                 nNumberOfSections = 0;
             }
 
+            nNumberOfSections = (qint32)qMin((qint64)nNumberOfSections, qMax(listLCSegments.at(i).nSize - (qint64)sizeof(XMACH_DEF::segment_command_64), (qint64)0) /
+                                                                            (qint64)sizeof(XMACH_DEF::section_64));
+
             nOffset += sizeof(XMACH_DEF::segment_command_64);
 
             for (qint32 j = 0; j < nNumberOfSections; j++) {
@@ -2639,6 +2745,9 @@ QList<XMACH::SECTION_RECORD> XMACH::getSectionRecords(QList<XMACH::COMMAND_RECOR
             if (nNumberOfSections & 0xFFFFFF00) {
                 nNumberOfSections = 0;
             }
+
+            nNumberOfSections = (qint32)qMin((qint64)nNumberOfSections, qMax(listLCSegments.at(i).nSize - (qint64)sizeof(XMACH_DEF::segment_command), (qint64)0) /
+                                                                            (qint64)sizeof(XMACH_DEF::section));
 
             nOffset += sizeof(XMACH_DEF::segment_command);
 
@@ -2888,7 +2997,7 @@ qint32 XMACH::getSectionNumber(const QString &sName, QList<XMACH::SECTION_RECORD
     qint32 nNumberOfSections = pListSectionRecords->count();
 
     for (qint32 i = 0; i < nNumberOfSections; i++) {
-        QString _sName = QString(pListSectionRecords->at(i).s.section32.sectname);  // TODO Check 64
+        QString _sName = _getFixedString(pListSectionRecords->at(i).s.section32.sectname, 16);  // section/section_64 share the sectname offset
         if (_sName.size() > 16) {
             _sName.resize(16);
         }
@@ -2964,9 +3073,9 @@ QList<QString> XMACH::getSectionNames(QList<SECTION_RECORD> *pListSectionRecords
         QString sString;
 
         if (pListSectionRecords->at(i).bIs64) {
-            sString = pListSectionRecords->at(i).s.section64.sectname;
+            sString = _getFixedString(pListSectionRecords->at(i).s.section64.sectname, 16);
         } else {
-            sString = pListSectionRecords->at(i).s.section32.sectname;
+            sString = _getFixedString(pListSectionRecords->at(i).s.section32.sectname, 16);
         }
 
         listResult.append(sString);
@@ -2994,7 +3103,7 @@ qint32 XMACH::getSegmentNumber(const QString &sName, QList<XMACH::SEGMENT_RECORD
     qint32 nNumberOfSegments = pListSegmentRecords->count();
 
     for (qint32 i = 0; i < nNumberOfSegments; i++) {
-        QString _sName = QString(pListSegmentRecords->at(i).s.segment32.segname);  // TODO Check 64
+        QString _sName = _getFixedString(pListSegmentRecords->at(i).s.segment32.segname, 16);  // segment_command/_64 share the segname offset
         if (_sName.size() > 16) {
             _sName.resize(16);
         }
@@ -3026,6 +3135,10 @@ XMACH_DEF::dyld_info_command XMACH::get_dyld_info_command()
 
     qint64 nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_DYLD_INFO_ONLY, 0);
 
+    if (nOffset == -1) {
+        nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_DYLD_INFO, 0);
+    }
+
     if (nOffset != -1) {
         result = _read_dyld_info_command(nOffset);
     }
@@ -3045,8 +3158,8 @@ XMACH_DEF::dyld_info_command XMACH::_read_dyld_info_command(qint64 nOffset)
     result.rebase_size = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, rebase_size), bIsBigEndian);
     result.bind_off = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, bind_off), bIsBigEndian);
     result.bind_size = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, bind_size), bIsBigEndian);
-    result.weak_bind_off = read_int32(nOffset + offsetof(XMACH_DEF::dyld_info_command, weak_bind_off), bIsBigEndian);
-    result.weak_bind_size = read_int32(nOffset + offsetof(XMACH_DEF::dyld_info_command, weak_bind_size), bIsBigEndian);
+    result.weak_bind_off = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, weak_bind_off), bIsBigEndian);
+    result.weak_bind_size = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, weak_bind_size), bIsBigEndian);
     result.lazy_bind_off = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, lazy_bind_off), bIsBigEndian);
     result.lazy_bind_size = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, lazy_bind_size), bIsBigEndian);
     result.export_off = read_uint32(nOffset + offsetof(XMACH_DEF::dyld_info_command, export_off), bIsBigEndian);
@@ -3139,7 +3252,7 @@ QString XMACH::getLoadDylinker()
     qint64 nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_LOAD_DYLINKER, 0);
 
     if (nOffset != -1) {
-        qint64 nStringOffset = read_uint32(nOffset + offsetof(XMACH_DEF::dylinker_command, name));
+        qint64 nStringOffset = read_uint32(nOffset + offsetof(XMACH_DEF::dylinker_command, name), isBigEndian());
 
         sResult = read_ansiString(nOffset + nStringOffset);
     }
@@ -3167,7 +3280,7 @@ QString XMACH::getRPath()
     qint64 nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_RPATH, 0);
 
     if (nOffset != -1) {
-        qint64 nStringOffset = read_uint32(nOffset + offsetof(XMACH_DEF::rpath_command, path));
+        qint64 nStringOffset = read_uint32(nOffset + offsetof(XMACH_DEF::rpath_command, path), isBigEndian());
 
         sResult = read_ansiString(nOffset + nStringOffset);
     }
@@ -4311,8 +4424,8 @@ XMACH_DEF::entry_point_command XMACH::_read_entry_point_command(qint64 nOffset)
 
     result.cmd = read_uint32(nOffset + offsetof(XMACH_DEF::entry_point_command, cmd), bIsBigEndian);
     result.cmdsize = read_uint32(nOffset + offsetof(XMACH_DEF::entry_point_command, cmdsize), bIsBigEndian);
-    result.entryoff = read_uint32(nOffset + offsetof(XMACH_DEF::entry_point_command, entryoff), bIsBigEndian);
-    result.stacksize = read_uint32(nOffset + offsetof(XMACH_DEF::entry_point_command, stacksize), bIsBigEndian);
+    result.entryoff = read_uint64(nOffset + offsetof(XMACH_DEF::entry_point_command, entryoff), bIsBigEndian);
+    result.stacksize = read_uint64(nOffset + offsetof(XMACH_DEF::entry_point_command, stacksize), bIsBigEndian);
 
     return result;
 }
@@ -4849,7 +4962,7 @@ QList<XMACH::TOC_RECORD> XMACH::get_toc_list()
     bool bIsBigEndian = isBigEndian();
 
     qint64 nOffset = dysymtab.tocoff;
-    qint32 nNumberOfRecords = dysymtab.ntoc;
+    qint32 nNumberOfRecords = _getFittingRecordCount(this, nOffset, dysymtab.ntoc, get_dylib_table_of_contents_size());
 
     for (qint32 i = 0; i < nNumberOfRecords; i++) {
         TOC_RECORD record = {};
@@ -4875,7 +4988,7 @@ QList<XMACH::MODTAB_RECORD> XMACH::get_modtab_list()
     bool bIs64 = is64();
 
     qint64 nOffset = dysymtab.modtaboff;
-    qint32 nNumberOfRecords = dysymtab.nmodtab;
+    qint32 nNumberOfRecords = _getFittingRecordCount(this, nOffset, dysymtab.nmodtab, bIs64 ? get_dylib_module_64_size() : get_dylib_module_size());
 
     for (qint32 i = 0; i < nNumberOfRecords; i++) {
         MODTAB_RECORD record = {};
@@ -4909,7 +5022,7 @@ QList<XMACH::REFERENCE_RECORD> XMACH::get_extrefsyms_list()
     bool bIsBigEndian = isBigEndian();
 
     qint64 nOffset = dysymtab.extrefsymoff;
-    qint32 nNumberOfRecords = dysymtab.nextrefsyms;
+    qint32 nNumberOfRecords = _getFittingRecordCount(this, nOffset, dysymtab.nextrefsyms, get_dylib_reference_size());
 
     for (qint32 i = 0; i < nNumberOfRecords; i++) {
         REFERENCE_RECORD record = {};
@@ -4961,6 +5074,8 @@ QList<XMACH::RELOC_RECORD> XMACH::getRelocRecords(qint64 nOffset, qint32 nNumber
 {
     QList<XMACH::RELOC_RECORD> listResult;
 
+    nNumberOfRecords = _getFittingRecordCount(this, nOffset, (quint32)qMax(nNumberOfRecords, 0), get_relocation_info_size());
+
     for (qint32 i = 0; i < nNumberOfRecords; i++) {
         RELOC_RECORD record = {};
 
@@ -4980,6 +5095,8 @@ QList<XMACH::VALUE32_RECORD> XMACH::getValue32Records(qint64 nOffset, qint32 nNu
 {
     QList<VALUE32_RECORD> listResult;
     bool bIsBigEndian = isBigEndian();
+
+    nNumberOfRecords = _getFittingRecordCount(this, nOffset, (quint32)qMax(nNumberOfRecords, 0), get_value32_size());
 
     for (qint32 i = 0; i < nNumberOfRecords; i++) {
         VALUE32_RECORD record = {};
@@ -5021,9 +5138,13 @@ XMACH_DEF::dyld_info_command XMACH::get_dyld_info()
 {
     XMACH_DEF::dyld_info_command result = {};
 
-    QList<XMACH::COMMAND_RECORD> listCommandRecords = getCommandRecords(XMACH_DEF::S_LC_DYLD_INFO_ONLY);
+    QList<XMACH::COMMAND_RECORD> listCommandRecords = getCommandRecords();
 
     qint64 nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_DYLD_INFO_ONLY, 0, &listCommandRecords);
+
+    if (nOffset == -1) {
+        nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_DYLD_INFO, 0, &listCommandRecords);
+    }
 
     if (nOffset != -1) {
         result = _read_dyld_info_command(nOffset);
@@ -5109,39 +5230,17 @@ XMACH_DEF::linkedit_data_command XMACH::get_linkedit_data(quint32 nCommandID)
 
 QList<XMACH::FUNCTION_RECORD> XMACH::getFunctionRecords(qint64 nOffset, qint64 nSize)
 {
-    QList<FUNCTION_RECORD> listRecords;
-
-    XBinary::_MEMORY_MAP memoryMap = getMemoryMap();
-
-    qint32 nRawOffset = 0;
-
-    for (qint64 nCurrentOffset = nOffset; nCurrentOffset < (nOffset + nSize);) {
-        PACKED_UINT uleb128 = read_uleb128(nCurrentOffset, (nOffset + nSize) - nCurrentOffset);
-
-        if ((uleb128.nValue == 0) && (nCurrentOffset != nOffset)) {
-            break;
-        }
-
-        nRawOffset += uleb128.nValue;
-
-        FUNCTION_RECORD record = {};
-        record.nValue = uleb128.nValue;
-        record.nDataOffset = nCurrentOffset;
-        record.nDataSize = uleb128.nByteSize;
-        record.nFunctionOffset = nRawOffset;
-        record.nFunctionAddress = offsetToAddress(&memoryMap, nRawOffset);
-
-        listRecords.append(record);
-
-        nCurrentOffset += uleb128.nByteSize;
-    }
-
-    return listRecords;
+    return getFunctionRecords(nOffset, nSize, nullptr);
 }
 
 QList<XMACH::DICE_RECORD> XMACH::getDiceRecords(qint64 nOffset, qint64 nSize)
 {
     QList<XMACH::DICE_RECORD> listRecords;
+
+    // Only whole entries that lie in the file; the count is capped like the other tables.
+    qint64 nEntrySize = sizeof(XMACH_DEF::data_in_code_entry);
+    qint64 nNumberOfEntries = _getFittingRecordCount(this, nOffset, (quint32)qMin(qMax(nSize, (qint64)0) / nEntrySize, (qint64)0xFFFFFFFF), nEntrySize);
+    nSize = nNumberOfEntries * nEntrySize;
 
     for (qint64 nCurrentOffset = nOffset; nCurrentOffset < (nOffset + nSize);) {
         XMACH::DICE_RECORD record = {};
@@ -5189,7 +5288,9 @@ XBinary::MODE XMACH::getMode()
 {
     MODE result = MODE_32;
 
-    if (getHeader_magic() == XMACH_DEF::S_MH_MAGIC_64) {
+    quint32 nMagic = getHeader_magic();
+
+    if ((nMagic == XMACH_DEF::S_MH_MAGIC_64) || (nMagic == XMACH_DEF::S_MH_CIGAM_64)) {
         result = MODE_64;
     } else {
         result = MODE_32;
@@ -5483,66 +5584,31 @@ XBinary::FILEFORMATINFO XMACH::getFileFormatInfo(PDSTRUCT *pPdStruct)
 
 bool XMACH::handleImport(qint64 nOffset, qint64 nRelOffset, qint64 nSize, QList<EXPORT_RECORD> *pListExportRecords, const QString &sCurrentName, PDSTRUCT *pPdStruct)
 {
-    if (nRelOffset >= nSize) {
+    // Walks the export trie at nOffset (nSize bytes) from the node at nRelOffset. Reads stay inside the
+    // trie, flags/address follow each other correctly and a node is visited once (no endless recursion).
+    if ((nRelOffset < 0) || (nRelOffset >= nSize) || (!pListExportRecords)) {
         return false;
     }
 
-    PACKED_UINT terminal_size = read_uleb128(nOffset + nRelOffset, nSize);
+    QByteArray baData = _readLinkeditBlob(nOffset, nSize, XMACH_MAX_BLOB_SIZE);
 
-    if (!terminal_size.bIsValid) {
+    if (nRelOffset >= baData.size()) {
         return false;
     }
 
-    nRelOffset += terminal_size.nByteSize;
+    QList<EXPORT_TRIE_RECORD> listRecords;
 
-    if (terminal_size.nValue > 0) {
+    _getExportTrieRecords(baData, nOffset, nRelOffset, sCurrentName, &listRecords, pPdStruct);
+
+    qint32 nNumberOfRecords = listRecords.count();
+
+    for (qint32 i = 0; i < nNumberOfRecords; i++) {
         EXPORT_RECORD exportRecord = {};
-        exportRecord.sName = sCurrentName;
-
-        PACKED_UINT flags = read_uleb128(nOffset + nRelOffset, nSize);
-
-        if (!flags.bIsValid) {
-            return false;
-        }
-
-        nRelOffset += terminal_size.nByteSize;
-
-        exportRecord.nFlags = flags.nValue;
-
-        PACKED_UINT address = read_uleb128(nOffset + nRelOffset, nSize);
-
-        if (!address.bIsValid) {
-            return false;
-        }
-
-        nRelOffset += address.nByteSize;
-
-        exportRecord.nOffset = address.nValue;
+        exportRecord.sName = listRecords.at(i).sName;
+        exportRecord.nOffset = (qint64)listRecords.at(i).nAddress;
+        exportRecord.nFlags = (quint32)listRecords.at(i).nFlags;
 
         pListExportRecords->append(exportRecord);
-    }
-
-    PACKED_UINT childCount = read_uleb128(nOffset + nRelOffset, nSize);
-
-    if (!childCount.bIsValid) {
-        return false;
-    }
-
-    nRelOffset += childCount.nByteSize;
-
-    for (quint64 i = 0; i < childCount.nValue; i++) {
-        QString sString = read_ansiString(nOffset + nRelOffset, 500);
-        nRelOffset += sString.length() + 1;
-
-        PACKED_UINT nodeOffset = read_uleb128(nOffset + nRelOffset, nSize);
-
-        if (!nodeOffset.bIsValid) {
-            return false;
-        }
-
-        nRelOffset += nodeOffset.nByteSize;
-
-        handleImport(nOffset, nodeOffset.nValue, nSize, pListExportRecords, sCurrentName + sString, pPdStruct);
     }
 
     return true;
@@ -6790,7 +6856,7 @@ XADDR XMACH::readOpcodesInterface_bind(char *pData, XADDR nAddress, qint64 nSize
         nAddress++;
 
         if (bImm) {
-            opcodeMain.sName += QString("(%1)").arg(nByte & XMACH_DEF::S_REBASE_IMMEDIATE_MASK);
+            opcodeMain.sName += QString("(%1)").arg(nByte & XMACH_DEF::S_BIND_IMMEDIATE_MASK);
         }
 
         if (bString && bSuccess) {
@@ -6855,9 +6921,10 @@ XADDR XMACH::readOpcodesInterface_export(char *pData, XADDR nAddress, qint64 nSi
             bSuccess = _read_opcode_uleb128(&opcodeSymbolOffset, &pData, &nSize, &nAddress, &nResult, "Symbol offset");
         }
 
-        PACKED_UINT uChildCount = _read_uleb128(pData, nSize);
+        PACKED_UINT uChildCount = {};
 
         if (bSuccess) {
+            uChildCount = _read_uleb128(pData, nSize);
             bSuccess = _read_opcode_uleb128(&opcodeChildCount, &pData, &nSize, &nAddress, &nResult, "Child count");
         }
 
@@ -7025,6 +7092,1384 @@ QList<QString> XMACH::getSearchSignatures()
     listResult.append("FEEDFACF");
 
     return listResult;
+}
+
+QString XMACH::_getFixedString(const char *pData, qint32 nMaxSize)
+{
+    qint32 nSize = 0;
+
+    while ((nSize < nMaxSize) && (pData[nSize] != 0)) {
+        nSize++;
+    }
+
+    return QString::fromUtf8(pData, nSize);
+}
+
+QByteArray XMACH::_readLinkeditBlob(qint64 nOffset, qint64 nSize, qint64 nLimit)
+{
+    QByteArray baResult;
+
+    qint64 nFileSize = getSize();
+
+    if ((nOffset >= 0) && (nSize > 0) && (nOffset < nFileSize)) {
+        qint64 _nSize = qMin(nSize, nFileSize - nOffset);
+        _nSize = qMin(_nSize, nLimit);
+
+        baResult = read_array(nOffset, _nSize);
+    }
+
+    return baResult;
+}
+
+XMACH_DEF::entry_point_command XMACH::get_entry_point_command()
+{
+    XMACH_DEF::entry_point_command result = {};
+
+    qint64 nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_MAIN, 0);
+
+    if ((nOffset != -1) && checkOffsetSize(nOffset, sizeof(XMACH_DEF::entry_point_command))) {
+        result = _read_entry_point_command(nOffset);
+    }
+
+    return result;
+}
+
+XMACH_DEF::build_version_command XMACH::get_build_version_command()
+{
+    XMACH_DEF::build_version_command result = {};
+
+    qint64 nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_BUILD_VERSION, 0);
+
+    if ((nOffset != -1) && checkOffsetSize(nOffset, sizeof(XMACH_DEF::build_version_command))) {
+        result = _read_build_version_command(nOffset);
+    }
+
+    return result;
+}
+
+XMACH_DEF::twolevel_hints_command XMACH::get_twolevel_hints_command()
+{
+    XMACH_DEF::twolevel_hints_command result = {};
+
+    qint64 nOffset = getCommandRecordOffset(XMACH_DEF::S_LC_TWOLEVEL_HINTS, 0);
+
+    if ((nOffset != -1) && checkOffsetSize(nOffset, sizeof(XMACH_DEF::twolevel_hints_command))) {
+        result = _read_twolevel_hints_command(nOffset);
+    }
+
+    return result;
+}
+
+XMACH_DEF::routines_command XMACH::_read_routines_command(qint64 nOffset)
+{
+    XMACH_DEF::routines_command result = {};
+
+    bool bIsBigEndian = isBigEndian();
+
+    result.cmd = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, cmd), bIsBigEndian);
+    result.cmdsize = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, cmdsize), bIsBigEndian);
+    result.init_address = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, init_address), bIsBigEndian);
+    result.init_module = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, init_module), bIsBigEndian);
+    result.reserved1 = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, reserved1), bIsBigEndian);
+    result.reserved2 = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, reserved2), bIsBigEndian);
+    result.reserved3 = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, reserved3), bIsBigEndian);
+    result.reserved4 = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, reserved4), bIsBigEndian);
+    result.reserved5 = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, reserved5), bIsBigEndian);
+    result.reserved6 = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command, reserved6), bIsBigEndian);
+
+    return result;
+}
+
+XMACH_DEF::routines_command_64 XMACH::_read_routines_command_64(qint64 nOffset)
+{
+    XMACH_DEF::routines_command_64 result = {};
+
+    bool bIsBigEndian = isBigEndian();
+
+    result.cmd = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command_64, cmd), bIsBigEndian);
+    result.cmdsize = read_uint32(nOffset + offsetof(XMACH_DEF::routines_command_64, cmdsize), bIsBigEndian);
+    result.init_address = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, init_address), bIsBigEndian);
+    result.init_module = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, init_module), bIsBigEndian);
+    result.reserved1 = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, reserved1), bIsBigEndian);
+    result.reserved2 = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, reserved2), bIsBigEndian);
+    result.reserved3 = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, reserved3), bIsBigEndian);
+    result.reserved4 = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, reserved4), bIsBigEndian);
+    result.reserved5 = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, reserved5), bIsBigEndian);
+    result.reserved6 = read_uint64(nOffset + offsetof(XMACH_DEF::routines_command_64, reserved6), bIsBigEndian);
+
+    return result;
+}
+
+XMACH_DEF::prebound_dylib_command XMACH::_read_prebound_dylib_command(qint64 nOffset)
+{
+    XMACH_DEF::prebound_dylib_command result = {};
+
+    bool bIsBigEndian = isBigEndian();
+
+    result.cmd = read_uint32(nOffset + offsetof(XMACH_DEF::prebound_dylib_command, cmd), bIsBigEndian);
+    result.cmdsize = read_uint32(nOffset + offsetof(XMACH_DEF::prebound_dylib_command, cmdsize), bIsBigEndian);
+    result.name = read_uint32(nOffset + offsetof(XMACH_DEF::prebound_dylib_command, name), bIsBigEndian);
+    result.nmodules = read_uint32(nOffset + offsetof(XMACH_DEF::prebound_dylib_command, nmodules), bIsBigEndian);
+    result.linked_modules = read_uint32(nOffset + offsetof(XMACH_DEF::prebound_dylib_command, linked_modules), bIsBigEndian);
+
+    return result;
+}
+
+XMACH_DEF::fileset_entry_command XMACH::_read_fileset_entry_command(qint64 nOffset)
+{
+    XMACH_DEF::fileset_entry_command result = {};
+
+    bool bIsBigEndian = isBigEndian();
+
+    result.cmd = read_uint32(nOffset + offsetof(XMACH_DEF::fileset_entry_command, cmd), bIsBigEndian);
+    result.cmdsize = read_uint32(nOffset + offsetof(XMACH_DEF::fileset_entry_command, cmdsize), bIsBigEndian);
+    result.vmaddr = read_uint64(nOffset + offsetof(XMACH_DEF::fileset_entry_command, vmaddr), bIsBigEndian);
+    result.fileoff = read_uint64(nOffset + offsetof(XMACH_DEF::fileset_entry_command, fileoff), bIsBigEndian);
+    result.entry_id = read_uint32(nOffset + offsetof(XMACH_DEF::fileset_entry_command, entry_id), bIsBigEndian);
+    result.reserved = read_uint32(nOffset + offsetof(XMACH_DEF::fileset_entry_command, reserved), bIsBigEndian);
+
+    return result;
+}
+
+XMACH_DEF::dyld_chained_starts_in_segment XMACH::_read_dyld_chained_starts_in_segment(qint64 nOffset)
+{
+    XMACH_DEF::dyld_chained_starts_in_segment result = {};
+
+    bool bIsBigEndian = isBigEndian();
+
+    // The packed on-disk layout is 22 bytes + page_start[]; the C struct is padded, so use fixed offsets.
+    result.size = read_uint32(nOffset + 0, bIsBigEndian);
+    result.page_size = read_uint16(nOffset + 4, bIsBigEndian);
+    result.pointer_format = read_uint16(nOffset + 6, bIsBigEndian);
+    result.segment_offset = read_uint64(nOffset + 8, bIsBigEndian);
+    result.max_valid_pointer = read_uint32(nOffset + 16, bIsBigEndian);
+    result.page_count = read_uint16(nOffset + 20, bIsBigEndian);
+    result.page_start[0] = read_uint16(nOffset + 22, bIsBigEndian);
+
+    return result;
+}
+
+QList<XMACH::VERSION_MIN_RECORD> XMACH::getVersionMinRecords()
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getVersionMinRecords(&listCommandRecords);
+}
+
+QList<XMACH::VERSION_MIN_RECORD> XMACH::getVersionMinRecords(QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<VERSION_MIN_RECORD> listResult;
+
+    qint32 nNumberOfCommands = pListCommandRecords->count();
+
+    for (qint32 i = 0; i < nNumberOfCommands; i++) {
+        const COMMAND_RECORD &command = pListCommandRecords->at(i);
+
+        if (((command.nId == XMACH_DEF::S_LC_VERSION_MIN_MACOSX) || (command.nId == XMACH_DEF::S_LC_VERSION_MIN_IPHONEOS) ||
+             (command.nId == XMACH_DEF::S_LC_VERSION_MIN_TVOS) || (command.nId == XMACH_DEF::S_LC_VERSION_MIN_WATCHOS)) &&
+            (command.nSize >= (qint64)sizeof(XMACH_DEF::version_min_command))) {
+            VERSION_MIN_RECORD record = {};
+            record.nStructOffset = command.nStructOffset;
+            record.version_min = _read_version_min_command(command.nStructOffset);
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::BUILD_VERSION_RECORD> XMACH::getBuildVersionRecords()
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getBuildVersionRecords(&listCommandRecords);
+}
+
+QList<XMACH::BUILD_VERSION_RECORD> XMACH::getBuildVersionRecords(QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<BUILD_VERSION_RECORD> listResult;
+
+    bool bIsBigEndian = isBigEndian();
+    qint32 nNumberOfCommands = pListCommandRecords->count();
+
+    for (qint32 i = 0; i < nNumberOfCommands; i++) {
+        const COMMAND_RECORD &command = pListCommandRecords->at(i);
+
+        if ((command.nId == XMACH_DEF::S_LC_BUILD_VERSION) && (command.nSize >= (qint64)sizeof(XMACH_DEF::build_version_command))) {
+            BUILD_VERSION_RECORD record = {};
+            record.nStructOffset = command.nStructOffset;
+            record.build_version = _read_build_version_command(command.nStructOffset);
+
+            qint64 nMaxTools = (command.nSize - (qint64)sizeof(XMACH_DEF::build_version_command)) / (qint64)sizeof(XMACH_DEF::build_tool_version);
+            qint64 nNumberOfTools = qMin((qint64)record.build_version.ntools, nMaxTools);
+            nNumberOfTools = qMin(nNumberOfTools, (qint64)0x1000);
+
+            qint64 nToolOffset = command.nStructOffset + (qint64)sizeof(XMACH_DEF::build_version_command);
+
+            for (qint64 j = 0; j < nNumberOfTools; j++) {
+                record.listTools.append(_read_build_tool_version(nToolOffset, bIsBigEndian));
+                nToolOffset += sizeof(XMACH_DEF::build_tool_version);
+            }
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::THREAD_RECORD> XMACH::getThreadRecords()
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getThreadRecords(&listCommandRecords);
+}
+
+QList<XMACH::THREAD_RECORD> XMACH::getThreadRecords(QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<THREAD_RECORD> listResult;
+
+    bool bIsBigEndian = isBigEndian();
+    quint32 nCpuType = (quint32)getHeader_cputype();
+    qint64 nFileSize = getSize();
+    qint32 nNumberOfCommands = pListCommandRecords->count();
+
+    for (qint32 i = 0; i < nNumberOfCommands; i++) {
+        const COMMAND_RECORD &command = pListCommandRecords->at(i);
+
+        if ((command.nId != XMACH_DEF::S_LC_THREAD) && (command.nId != XMACH_DEF::S_LC_UNIXTHREAD)) {
+            continue;
+        }
+
+        qint64 nEnd = qMin(command.nStructOffset + command.nSize, nFileSize);
+        qint64 nPos = command.nStructOffset + (qint64)sizeof(XMACH_DEF::load_command);
+
+        for (qint32 j = 0; (j < 0x100) && ((nPos + (qint64)sizeof(XMACH_DEF::state_hdr_t)) <= nEnd); j++) {
+            THREAD_RECORD record = {};
+            record.nCommandOffset = command.nStructOffset;
+            record.nCommand = command.nId;
+            record.nStructOffset = nPos;
+            record.flavor = read_uint32(nPos + offsetof(XMACH_DEF::state_hdr_t, flavor), bIsBigEndian);
+            record.count = read_uint32(nPos + offsetof(XMACH_DEF::state_hdr_t, count), bIsBigEndian);
+            record.nStateOffset = nPos + (qint64)sizeof(XMACH_DEF::state_hdr_t);
+
+            qint64 nAvailable = nEnd - record.nStateOffset;
+            qint64 nStateSize = (qint64)record.count * 4;
+            bool bTruncated = (nStateSize > nAvailable);
+
+            if (bTruncated) {
+                nStateSize = (nAvailable / 4) * 4;
+            }
+
+            record.nStateSize = nStateSize;
+
+            qint64 nNumberOfWords = qMin(nStateSize / 4, (qint64)0x400);
+
+            for (qint64 k = 0; k < nNumberOfWords; k++) {
+                record.listStateWords.append(read_uint32(record.nStateOffset + k * 4, bIsBigEndian));
+            }
+
+            qint64 nState = record.nStateOffset;
+            quint32 nFlavor = record.flavor;
+
+            if (((nCpuType == XMACH_DEF::S_CPU_TYPE_I386) || (nCpuType == XMACH_DEF::S_CPU_TYPE_X86_64)) && (nFlavor == XMACH_DEF::S_x86_THREAD_STATE) &&
+                (nStateSize >= (qint64)sizeof(XMACH_DEF::x86_state_hdr_t))) {
+                // x86_THREAD_STATE wraps one of the two states with its own header
+                nFlavor = read_uint32(nState, bIsBigEndian);
+                nState += sizeof(XMACH_DEF::x86_state_hdr_t);
+                nStateSize -= sizeof(XMACH_DEF::x86_state_hdr_t);
+            }
+
+            qint64 nPCOffset = -1;
+            qint32 nPCSize = 0;
+
+            if ((nCpuType == XMACH_DEF::S_CPU_TYPE_I386) && (nFlavor == XMACH_DEF::S_x86_THREAD_STATE32)) {
+                nPCOffset = offsetof(XMACH_DEF::x86_thread_state32_t, eip);
+                nPCSize = 4;
+            } else if ((nCpuType == XMACH_DEF::S_CPU_TYPE_X86_64) && (nFlavor == XMACH_DEF::S_x86_THREAD_STATE64)) {
+                nPCOffset = offsetof(XMACH_DEF::x86_thread_state64_t, rip);
+                nPCSize = 8;
+            } else if ((nCpuType == XMACH_DEF::S_CPU_TYPE_ARM) && (nFlavor == XMACH_DEF::S_ARM_THREAD_STATE)) {
+                nPCOffset = offsetof(XMACH_DEF::arm_thread_state32_t, pc);
+                nPCSize = 4;
+            } else if ((nCpuType == XMACH_DEF::S_CPU_TYPE_ARM64) && (nFlavor == XMACH_DEF::S_ARM_THREAD_STATE64)) {
+                nPCOffset = offsetof(XMACH_DEF::arm_thread_state64_t, pc);
+                nPCSize = 8;
+            } else if ((nCpuType == XMACH_DEF::S_CPU_TYPE_POWERPC) && (nFlavor == XMACH_DEF::PPC_THREAD_STATE)) {
+                nPCOffset = offsetof(XMACH_DEF::ppc_thread_state32_t, srr0);
+                nPCSize = 4;
+            } else if ((nCpuType == XMACH_DEF::S_CPU_TYPE_POWERPC64) && (nFlavor == XMACH_DEF::PPC_THREAD_STATE64)) {
+                nPCOffset = offsetof(XMACH_DEF::ppc_thread_state64_t, srr0);
+                nPCSize = 8;
+            } else if ((nCpuType == XMACH_DEF::S_CPU_TYPE_MC680x0) && (nFlavor == XMACH_DEF::S_M68K_THREAD_STATE_REGS)) {
+                nPCOffset = offsetof(XMACH_DEF::m68k_thread_state32_t, pc);
+                nPCSize = 4;
+            }
+
+            if ((nPCOffset != -1) && ((nPCOffset + nPCSize) <= nStateSize)) {
+                record.bIsEntryPointValid = true;
+
+                if (nPCSize == 8) {
+                    record.nEntryPoint = read_uint64(nState + nPCOffset, bIsBigEndian);
+                } else {
+                    record.nEntryPoint = read_uint32(nState + nPCOffset, bIsBigEndian);
+                }
+            }
+
+            listResult.append(record);
+
+            if (bTruncated) {
+                break;
+            }
+
+            nPos = record.nStateOffset + record.nStateSize;
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::ROUTINES_RECORD> XMACH::getRoutinesRecords()
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getRoutinesRecords(&listCommandRecords);
+}
+
+QList<XMACH::ROUTINES_RECORD> XMACH::getRoutinesRecords(QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<ROUTINES_RECORD> listResult;
+
+    qint32 nNumberOfCommands = pListCommandRecords->count();
+
+    for (qint32 i = 0; i < nNumberOfCommands; i++) {
+        const COMMAND_RECORD &command = pListCommandRecords->at(i);
+
+        if ((command.nId == XMACH_DEF::S_LC_ROUTINES) && (command.nSize >= (qint64)sizeof(XMACH_DEF::routines_command))) {
+            XMACH_DEF::routines_command routines = _read_routines_command(command.nStructOffset);
+
+            ROUTINES_RECORD record = {};
+            record.nStructOffset = command.nStructOffset;
+            record.bIs64 = false;
+            record.routines.cmd = routines.cmd;
+            record.routines.cmdsize = routines.cmdsize;
+            record.routines.init_address = routines.init_address;
+            record.routines.init_module = routines.init_module;
+            record.routines.reserved1 = routines.reserved1;
+            record.routines.reserved2 = routines.reserved2;
+            record.routines.reserved3 = routines.reserved3;
+            record.routines.reserved4 = routines.reserved4;
+            record.routines.reserved5 = routines.reserved5;
+            record.routines.reserved6 = routines.reserved6;
+
+            listResult.append(record);
+        } else if ((command.nId == XMACH_DEF::S_LC_ROUTINES_64) && (command.nSize >= (qint64)sizeof(XMACH_DEF::routines_command_64))) {
+            ROUTINES_RECORD record = {};
+            record.nStructOffset = command.nStructOffset;
+            record.bIs64 = true;
+            record.routines = _read_routines_command_64(command.nStructOffset);
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::STRING_COMMAND_RECORD> XMACH::getStringCommandRecords(quint32 nCommandID)
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getStringCommandRecords(nCommandID, &listCommandRecords);
+}
+
+QList<XMACH::STRING_COMMAND_RECORD> XMACH::getStringCommandRecords(quint32 nCommandID, QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<STRING_COMMAND_RECORD> listResult;
+
+    bool bIsBigEndian = isBigEndian();
+    qint32 nNumberOfCommands = pListCommandRecords->count();
+
+    for (qint32 i = 0; i < nNumberOfCommands; i++) {
+        const COMMAND_RECORD &command = pListCommandRecords->at(i);
+
+        if ((command.nId == nCommandID) && (command.nSize >= (qint64)(sizeof(XMACH_DEF::load_command) + sizeof(quint32)))) {
+            STRING_COMMAND_RECORD record = {};
+            record.nStructOffset = command.nStructOffset;
+            record.nCommand = command.nId;
+            record.nCommandSize = (quint32)command.nSize;
+            record.nStringOffset = read_uint32(command.nStructOffset + sizeof(XMACH_DEF::load_command), bIsBigEndian);
+
+            if ((record.nStringOffset >= (sizeof(XMACH_DEF::load_command) + sizeof(quint32))) && ((qint64)record.nStringOffset < command.nSize)) {
+                record.sString = read_ansiString(command.nStructOffset + record.nStringOffset, command.nSize - record.nStringOffset);
+            }
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::PREBOUND_DYLIB_RECORD> XMACH::getPreboundDylibRecords()
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getPreboundDylibRecords(&listCommandRecords);
+}
+
+QList<XMACH::PREBOUND_DYLIB_RECORD> XMACH::getPreboundDylibRecords(QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<PREBOUND_DYLIB_RECORD> listResult;
+
+    qint32 nNumberOfCommands = pListCommandRecords->count();
+
+    for (qint32 i = 0; i < nNumberOfCommands; i++) {
+        const COMMAND_RECORD &command = pListCommandRecords->at(i);
+
+        if ((command.nId == XMACH_DEF::S_LC_PREBOUND_DYLIB) && (command.nSize >= (qint64)sizeof(XMACH_DEF::prebound_dylib_command))) {
+            PREBOUND_DYLIB_RECORD record = {};
+            record.nStructOffset = command.nStructOffset;
+            record.prebound_dylib = _read_prebound_dylib_command(command.nStructOffset);
+
+            if ((record.prebound_dylib.name >= sizeof(XMACH_DEF::prebound_dylib_command)) && ((qint64)record.prebound_dylib.name < command.nSize)) {
+                record.sName = read_ansiString(command.nStructOffset + record.prebound_dylib.name, command.nSize - record.prebound_dylib.name);
+            }
+
+            if ((record.prebound_dylib.linked_modules >= sizeof(XMACH_DEF::prebound_dylib_command)) &&
+                ((qint64)record.prebound_dylib.linked_modules < command.nSize)) {
+                qint64 nVectorSize = ((qint64)record.prebound_dylib.nmodules + 7) / 8;
+                nVectorSize = qMin(nVectorSize, command.nSize - (qint64)record.prebound_dylib.linked_modules);
+
+                record.baLinkedModules = _readLinkeditBlob(command.nStructOffset + record.prebound_dylib.linked_modules, nVectorSize, 0x10000);
+            }
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::TWOLEVEL_HINT_RECORD> XMACH::getTwoLevelHintRecords()
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getTwoLevelHintRecords(&listCommandRecords);
+}
+
+QList<XMACH::TWOLEVEL_HINT_RECORD> XMACH::getTwoLevelHintRecords(QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<TWOLEVEL_HINT_RECORD> listResult;
+
+    qint64 nCommandOffset = getCommandRecordOffset(XMACH_DEF::S_LC_TWOLEVEL_HINTS, 0, pListCommandRecords);
+
+    if ((nCommandOffset != -1) && checkOffsetSize(nCommandOffset, sizeof(XMACH_DEF::twolevel_hints_command))) {
+        XMACH_DEF::twolevel_hints_command hints = _read_twolevel_hints_command(nCommandOffset);
+        bool bIsBigEndian = isBigEndian();
+        qint64 nFileSize = getSize();
+        qint64 nOffset = hints.offset;
+        qint64 nNumberOfHints = 0;
+
+        if (nOffset < nFileSize) {
+            nNumberOfHints = qMin((qint64)hints.nhints, (nFileSize - nOffset) / (qint64)sizeof(quint32));
+            nNumberOfHints = qMin(nNumberOfHints, (qint64)XMACH_MAX_RECORDS);
+        }
+
+        for (qint64 i = 0; i < nNumberOfHints; i++) {
+            quint32 nValue = read_uint32(nOffset, bIsBigEndian);
+
+            TWOLEVEL_HINT_RECORD record = {};
+            record.nStructOffset = nOffset;
+
+            // struct twolevel_hint { uint32_t isub_image:8, itoc:24; } follows the bit order of the file's byte order
+            if (bIsBigEndian) {
+                record.isub_image = nValue >> 24;
+                record.itoc = nValue & 0xFFFFFF;
+            } else {
+                record.isub_image = nValue & 0xFF;
+                record.itoc = nValue >> 8;
+            }
+
+            listResult.append(record);
+
+            nOffset += sizeof(quint32);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::FILESET_ENTRY_RECORD> XMACH::getFilesetEntryRecords()
+{
+    QList<COMMAND_RECORD> listCommandRecords = getCommandRecords();
+
+    return getFilesetEntryRecords(&listCommandRecords);
+}
+
+QList<XMACH::FILESET_ENTRY_RECORD> XMACH::getFilesetEntryRecords(QList<COMMAND_RECORD> *pListCommandRecords)
+{
+    QList<FILESET_ENTRY_RECORD> listResult;
+
+    qint32 nNumberOfCommands = pListCommandRecords->count();
+
+    for (qint32 i = 0; i < nNumberOfCommands; i++) {
+        const COMMAND_RECORD &command = pListCommandRecords->at(i);
+
+        if ((command.nId == XMACH_DEF::S_LC_FILESET_ENTRY) && (command.nSize >= (qint64)sizeof(XMACH_DEF::fileset_entry_command))) {
+            FILESET_ENTRY_RECORD record = {};
+            record.nStructOffset = command.nStructOffset;
+            record.fileset_entry = _read_fileset_entry_command(command.nStructOffset);
+
+            if ((record.fileset_entry.entry_id >= sizeof(XMACH_DEF::fileset_entry_command)) && ((qint64)record.fileset_entry.entry_id < command.nSize)) {
+                record.sEntryId = read_ansiString(command.nStructOffset + record.fileset_entry.entry_id, command.nSize - record.fileset_entry.entry_id);
+            }
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::DYLD_REBASE_RECORD> XMACH::getDyldRebaseRecords(PDSTRUCT *pPdStruct)
+{
+    QList<DYLD_REBASE_RECORD> listResult;
+
+    XMACH_DEF::dyld_info_command dyldInfo = get_dyld_info_command();
+
+    if (dyldInfo.rebase_size) {
+        QList<SEGMENT_RECORD> listSegmentRecords = getSegmentRecords();
+
+        listResult = decodeDyldRebaseOpcodes(dyldInfo.rebase_off, dyldInfo.rebase_size, &listSegmentRecords, pPdStruct);
+    }
+
+    return listResult;
+}
+
+static quint64 _getSegmentVmSize(QList<XMACH::SEGMENT_RECORD> *pListSegmentRecords, qint32 nSegmentIndex)
+{
+    const XMACH::SEGMENT_RECORD &segment = pListSegmentRecords->at(nSegmentIndex);
+
+    return segment.bIs64 ? segment.s.segment64.vmsize : (quint64)segment.s.segment32.vmsize;
+}
+
+QList<XMACH::DYLD_REBASE_RECORD> XMACH::decodeDyldRebaseOpcodes(qint64 nOffset, qint64 nSize, QList<SEGMENT_RECORD> *pListSegmentRecords, PDSTRUCT *pPdStruct)
+{
+    QList<DYLD_REBASE_RECORD> listResult;
+
+    QByteArray baData = _readLinkeditBlob(nOffset, nSize, XMACH_MAX_BLOB_SIZE);
+    qint64 nDataSize = baData.size();
+    const char *pData = baData.constData();
+
+    quint64 nPointerSize = is64() ? 8 : 4;
+    qint32 nNumberOfSegments = pListSegmentRecords->count();
+
+    quint32 nType = 0;
+    qint32 nSegmentIndex = 0;
+    quint64 nSegmentOffset = 0;
+    qint64 nPos = 0;
+    bool bStop = false;
+
+    while ((!bStop) && (nPos < nDataSize) && (listResult.count() < XMACH_MAX_RECORDS) && isPdStructNotCanceled(pPdStruct)) {
+        qint64 nOpcodeOffset = nOffset + nPos;
+        quint8 nByte = (quint8)pData[nPos++];
+        quint8 nImmediate = nByte & XMACH_DEF::S_REBASE_IMMEDIATE_MASK;
+        quint64 nCount = 0;
+        quint64 nSkip = 0;
+        quint64 nValue = 0;
+
+        switch (nByte & XMACH_DEF::S_REBASE_OPCODE_MASK) {
+            case XMACH_DEF::S_REBASE_OPCODE_DONE: bStop = true; break;
+            case XMACH_DEF::S_REBASE_OPCODE_SET_TYPE_IMM: nType = nImmediate; break;
+            case XMACH_DEF::S_REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+                nSegmentIndex = nImmediate;
+                if (!xmachReadUleb(baData, &nPos, &nSegmentOffset)) bStop = true;
+                break;
+            case XMACH_DEF::S_REBASE_OPCODE_ADD_ADDR_ULEB:
+                if (xmachReadUleb(baData, &nPos, &nValue)) nSegmentOffset += nValue;
+                else bStop = true;
+                break;
+            case XMACH_DEF::S_REBASE_OPCODE_ADD_ADDR_IMM_SCALED: nSegmentOffset += (quint64)nImmediate * nPointerSize; break;
+            case XMACH_DEF::S_REBASE_OPCODE_DO_REBASE_IMM_TIMES: nCount = nImmediate; break;
+            case XMACH_DEF::S_REBASE_OPCODE_DO_REBASE_ULEB_TIMES:
+                if (!xmachReadUleb(baData, &nPos, &nCount)) bStop = true;
+                break;
+            case XMACH_DEF::S_REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB:
+                if (xmachReadUleb(baData, &nPos, &nSkip)) nCount = 1;
+                else bStop = true;
+                break;
+            case XMACH_DEF::S_REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB:
+                if (!xmachReadUleb(baData, &nPos, &nCount) || !xmachReadUleb(baData, &nPos, &nSkip)) bStop = true;
+                break;
+            default: bStop = true; break;
+        }
+
+        for (quint64 i = 0; (!bStop) && (i < nCount); i++) {
+            if (listResult.count() >= XMACH_MAX_RECORDS) {
+                break;
+            }
+
+            // dyld rejects an address outside its segment: stop there, so a damaged repeat count
+            // or a skip cannot produce up to XMACH_MAX_RECORDS records past the segment
+            if ((nSegmentIndex >= nNumberOfSegments) || (nSegmentOffset >= _getSegmentVmSize(pListSegmentRecords, nSegmentIndex))) {
+                bStop = true;
+                break;
+            }
+
+            DYLD_REBASE_RECORD record = {};
+            record.nOpcodeOffset = nOpcodeOffset;
+            record.nType = nType;
+            record.nSegmentIndex = nSegmentIndex;
+            record.nSegmentOffset = nSegmentOffset;
+            record.nAddress = (XADDR)-1;
+
+            if (nSegmentIndex < nNumberOfSegments) {
+                const SEGMENT_RECORD &segment = pListSegmentRecords->at(nSegmentIndex);
+                record.nAddress = (segment.bIs64 ? segment.s.segment64.vmaddr : segment.s.segment32.vmaddr) + nSegmentOffset;
+            }
+
+            listResult.append(record);
+
+            nSegmentOffset += nSkip + nPointerSize;
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::DYLD_BIND_RECORD> XMACH::getDyldBindRecords(quint32 nOpcodeType, PDSTRUCT *pPdStruct)
+{
+    QList<DYLD_BIND_RECORD> listResult;
+
+    XMACH_DEF::dyld_info_command dyldInfo = get_dyld_info_command();
+
+    qint64 nOffset = 0;
+    qint64 nSize = 0;
+
+    if (nOpcodeType == OPCODE_TYPE_BIND) {
+        nOffset = dyldInfo.bind_off;
+        nSize = dyldInfo.bind_size;
+    } else if (nOpcodeType == OPCODE_TYPE_WEAK_BIND) {
+        nOffset = dyldInfo.weak_bind_off;
+        nSize = dyldInfo.weak_bind_size;
+    } else if (nOpcodeType == OPCODE_TYPE_LAZY_BIND) {
+        nOffset = dyldInfo.lazy_bind_off;
+        nSize = dyldInfo.lazy_bind_size;
+    }
+
+    if (nSize) {
+        QList<SEGMENT_RECORD> listSegmentRecords = getSegmentRecords();
+
+        listResult = decodeDyldBindOpcodes(nOpcodeType, nOffset, nSize, &listSegmentRecords, pPdStruct);
+    }
+
+    return listResult;
+}
+
+QList<XMACH::DYLD_BIND_RECORD> XMACH::decodeDyldBindOpcodes(quint32 nOpcodeType, qint64 nOffset, qint64 nSize, QList<SEGMENT_RECORD> *pListSegmentRecords,
+                                                            PDSTRUCT *pPdStruct)
+{
+    QList<DYLD_BIND_RECORD> listResult;
+
+    QByteArray baData = _readLinkeditBlob(nOffset, nSize, XMACH_MAX_BLOB_SIZE);
+    qint64 nDataSize = baData.size();
+    const char *pData = baData.constData();
+
+    quint64 nPointerSize = is64() ? 8 : 4;
+    qint32 nNumberOfSegments = pListSegmentRecords->count();
+    bool bLazy = (nOpcodeType == OPCODE_TYPE_LAZY_BIND);
+
+    quint32 nType = bLazy ? XMACH_DEF::S_BIND_TYPE_POINTER : 0;
+    qint32 nSegmentIndex = 0;
+    quint64 nSegmentOffset = 0;
+    qint64 nLibraryOrdinal = 0;
+    QString sSymbol;
+    quint32 nSymbolFlags = 0;
+    qint64 nAddend = 0;
+    qint64 nPos = 0;
+    bool bStop = false;
+
+    while ((!bStop) && (nPos < nDataSize) && (listResult.count() < XMACH_MAX_RECORDS) && isPdStructNotCanceled(pPdStruct)) {
+        qint64 nOpcodeOffset = nOffset + nPos;
+        quint8 nByte = (quint8)pData[nPos++];
+        quint8 nImmediate = nByte & XMACH_DEF::S_BIND_IMMEDIATE_MASK;
+        quint64 nCount = 0;
+        quint64 nSkip = 0;
+        quint64 nValue = 0;
+
+        switch (nByte & XMACH_DEF::S_BIND_OPCODE_MASK) {
+            case XMACH_DEF::S_BIND_OPCODE_DONE:
+                // Lazy binding info is a sequence of independent entries, each ending with DONE.
+                if (!bLazy) bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: nLibraryOrdinal = nImmediate; break;
+            case XMACH_DEF::S_BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
+                if (xmachReadUleb(baData, &nPos, &nValue)) nLibraryOrdinal = (qint64)nValue;
+                else bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
+                // 0 = self, otherwise a negative special ordinal (sign-extended 4-bit immediate)
+                nLibraryOrdinal = (nImmediate == 0) ? 0 : (qint64)(qint8)(XMACH_DEF::S_BIND_OPCODE_MASK | nImmediate);
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
+                nSymbolFlags = nImmediate;
+                if (!xmachReadCString(baData, &nPos, nDataSize, &sSymbol)) bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_SET_TYPE_IMM: nType = nImmediate; break;
+            case XMACH_DEF::S_BIND_OPCODE_SET_ADDEND_SLEB:
+                if (!xmachReadSleb(baData, &nPos, &nAddend)) bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+                nSegmentIndex = nImmediate;
+                if (!xmachReadUleb(baData, &nPos, &nSegmentOffset)) bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_ADD_ADDR_ULEB:
+                if (xmachReadUleb(baData, &nPos, &nValue)) nSegmentOffset += nValue;
+                else bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_DO_BIND: nCount = 1; break;
+            case XMACH_DEF::S_BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
+                if (xmachReadUleb(baData, &nPos, &nSkip)) nCount = 1;
+                else bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
+                nCount = 1;
+                nSkip = (quint64)nImmediate * nPointerSize;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
+                if (!xmachReadUleb(baData, &nPos, &nCount) || !xmachReadUleb(baData, &nPos, &nSkip)) bStop = true;
+                break;
+            case XMACH_DEF::S_BIND_OPCODE_THREADED:
+                // Threaded binds (arm64e before chained fixups): the ordinal table size is consumed,
+                // the pointer chains themselves are not described by this stream.
+                if (nImmediate == XMACH_DEF::S_BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB) {
+                    if (!xmachReadUleb(baData, &nPos, &nValue)) bStop = true;
+                } else if (nImmediate != XMACH_DEF::S_BIND_SUBOPCODE_THREADED_APPLY) {
+                    bStop = true;
+                }
+                break;
+            default: bStop = true; break;
+        }
+
+        for (quint64 i = 0; (!bStop) && (i < nCount); i++) {
+            if (listResult.count() >= XMACH_MAX_RECORDS) {
+                break;
+            }
+
+            // dyld rejects an address outside its segment: stop there, so a damaged repeat count
+            // or a skip cannot produce up to XMACH_MAX_RECORDS records past the segment
+            if ((nSegmentIndex >= nNumberOfSegments) || (nSegmentOffset >= _getSegmentVmSize(pListSegmentRecords, nSegmentIndex))) {
+                bStop = true;
+                break;
+            }
+
+            DYLD_BIND_RECORD record = {};
+            record.nOpcodeOffset = nOpcodeOffset;
+            record.nOpcodeType = nOpcodeType;
+            record.nType = nType;
+            record.nSegmentIndex = nSegmentIndex;
+            record.nSegmentOffset = nSegmentOffset;
+            record.nAddress = (XADDR)-1;
+            record.nLibraryOrdinal = nLibraryOrdinal;
+            record.sSymbol = sSymbol;
+            record.nSymbolFlags = nSymbolFlags;
+            record.nAddend = nAddend;
+
+            if (nSegmentIndex < nNumberOfSegments) {
+                const SEGMENT_RECORD &segment = pListSegmentRecords->at(nSegmentIndex);
+                record.nAddress = (segment.bIs64 ? segment.s.segment64.vmaddr : segment.s.segment32.vmaddr) + nSegmentOffset;
+            }
+
+            listResult.append(record);
+
+            nSegmentOffset += nSkip + nPointerSize;
+        }
+    }
+
+    return listResult;
+}
+
+XBinary::OFFSETSIZE XMACH::getExportTrieOffsetSize()
+{
+    OFFSETSIZE osResult = {};
+
+    XMACH_DEF::linkedit_data_command exportsTrie = get_linkedit_data(XMACH_DEF::S_LC_DYLD_EXPORTS_TRIE);
+
+    if (exportsTrie.datasize) {
+        osResult.nOffset = exportsTrie.dataoff;
+        osResult.nSize = exportsTrie.datasize;
+    } else {
+        XMACH_DEF::dyld_info_command dyldInfo = get_dyld_info_command();
+
+        osResult.nOffset = dyldInfo.export_off;
+        osResult.nSize = dyldInfo.export_size;
+    }
+
+    return osResult;
+}
+
+QList<XMACH::EXPORT_TRIE_RECORD> XMACH::getExportTrieRecords(PDSTRUCT *pPdStruct)
+{
+    OFFSETSIZE osExport = getExportTrieOffsetSize();
+
+    return getExportTrieRecords(osExport.nOffset, osExport.nSize, pPdStruct);
+}
+
+QList<XMACH::EXPORT_TRIE_RECORD> XMACH::getExportTrieRecords(qint64 nOffset, qint64 nSize, PDSTRUCT *pPdStruct)
+{
+    QList<EXPORT_TRIE_RECORD> listResult;
+
+    QByteArray baData = _readLinkeditBlob(nOffset, nSize, XMACH_MAX_BLOB_SIZE);
+
+    if (baData.size()) {
+        _getExportTrieRecords(baData, nOffset, 0, QString(), &listResult, pPdStruct);
+    }
+
+    return listResult;
+}
+
+void XMACH::_getExportTrieRecords(const QByteArray &baData, qint64 nDataOffset, qint64 nStartNode, const QString &sPrefix, QList<EXPORT_TRIE_RECORD> *pListRecords,
+                                  PDSTRUCT *pPdStruct)
+{
+    // Iterative depth-first walk (children in stored order). Every node is visited once, so a
+    // node offset that points back into the trie (a loop) or to a shared node ends that branch.
+    qint64 nDataSize = baData.size();
+    const char *pData = baData.constData();
+
+    QList<qint64> listStackNodes;
+    QList<QString> listStackNames;
+    QSet<qint64> stVisited;
+
+    listStackNodes.append(nStartNode);
+    listStackNames.append(sPrefix);
+
+    while ((!listStackNodes.isEmpty()) && (pListRecords->count() < XMACH_MAX_RECORDS) && isPdStructNotCanceled(pPdStruct)) {
+        qint64 nNode = listStackNodes.takeLast();
+        QString sName = listStackNames.takeLast();
+
+        if ((nNode < 0) || (nNode >= nDataSize) || stVisited.contains(nNode)) {
+            continue;
+        }
+
+        stVisited.insert(nNode);
+
+        qint64 nPos = nNode;
+        quint64 nTerminalSize = 0;
+
+        if (!xmachReadUleb(baData, &nPos, &nTerminalSize)) {
+            continue;
+        }
+
+        if (nTerminalSize > (quint64)(nDataSize - nPos)) {
+            continue;
+        }
+
+        if (nTerminalSize) {
+            qint64 nTerminalEnd = nPos + (qint64)nTerminalSize;
+            qint64 nTerminalPos = nPos;
+
+            EXPORT_TRIE_RECORD record = {};
+            record.nNodeOffset = nDataOffset + nNode;
+            record.sName = sName;
+
+            bool bValid = xmachReadUleb(baData, &nTerminalPos, &(record.nFlags));
+
+            if (bValid) {
+                if (record.nFlags & XMACH_DEF::S_EXPORT_SYMBOL_FLAGS_REEXPORT) {
+                    bValid = xmachReadUleb(baData, &nTerminalPos, &(record.nOther));
+
+                    if (bValid) {
+                        bValid = xmachReadCString(baData, &nTerminalPos, nTerminalEnd, &(record.sImportName));
+                    }
+                } else {
+                    bValid = xmachReadUleb(baData, &nTerminalPos, &(record.nAddress));
+
+                    if (bValid && (record.nFlags & XMACH_DEF::S_EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER)) {
+                        bValid = xmachReadUleb(baData, &nTerminalPos, &(record.nOther));
+                    }
+                }
+            }
+
+            if (bValid && (nTerminalPos <= nTerminalEnd)) {
+                pListRecords->append(record);
+            }
+
+            nPos = nTerminalEnd;
+        }
+
+        if (nPos >= nDataSize) {
+            continue;
+        }
+
+        qint32 nChildCount = (quint8)pData[nPos++];
+
+        QList<qint64> listChildNodes;
+        QList<QString> listChildNames;
+
+        for (qint32 i = 0; i < nChildCount; i++) {
+            QString sLabel;
+            quint64 nChildNode = 0;
+
+            if (!xmachReadCString(baData, &nPos, nDataSize, &sLabel)) {
+                break;
+            }
+
+            if (!xmachReadUleb(baData, &nPos, &nChildNode)) {
+                break;
+            }
+
+            if ((nChildNode < (quint64)nDataSize) && ((sName.size() + sLabel.size()) <= 0x4000)) {
+                listChildNodes.append((qint64)nChildNode);
+                listChildNames.append(sName + sLabel);
+            }
+        }
+
+        for (qint32 i = listChildNodes.count() - 1; i >= 0; i--) {
+            listStackNodes.append(listChildNodes.at(i));
+            listStackNames.append(listChildNames.at(i));
+        }
+    }
+}
+
+XMACH_DEF::dyld_chained_fixups_header XMACH::get_dyld_chained_fixups_header()
+{
+    XMACH_DEF::dyld_chained_fixups_header result = {};
+
+    XMACH_DEF::linkedit_data_command led = get_linkedit_data(XMACH_DEF::S_LC_DYLD_CHAINED_FIXUPS);
+
+    if (led.datasize && checkOffsetSize(led.dataoff, sizeof(XMACH_DEF::dyld_chained_fixups_header))) {
+        result = _read_dyld_chained_fixups_header(led.dataoff);
+    }
+
+    return result;
+}
+
+QList<XMACH::CHAINED_STARTS_RECORD> XMACH::getChainedStartsRecords(PDSTRUCT *pPdStruct)
+{
+    QList<CHAINED_STARTS_RECORD> listResult;
+
+    XMACH_DEF::linkedit_data_command led = get_linkedit_data(XMACH_DEF::S_LC_DYLD_CHAINED_FIXUPS);
+
+    if ((led.datasize >= sizeof(XMACH_DEF::dyld_chained_fixups_header)) && checkOffsetSize(led.dataoff, sizeof(XMACH_DEF::dyld_chained_fixups_header))) {
+        XMACH_DEF::dyld_chained_fixups_header header = _read_dyld_chained_fixups_header(led.dataoff);
+        bool bIsBigEndian = isBigEndian();
+        qint64 nBlobEnd = qMin((qint64)led.dataoff + (qint64)led.datasize, getSize());
+        qint64 nStartsOffset = (qint64)led.dataoff + header.starts_offset;
+
+        if ((header.starts_offset != 0) && ((nStartsOffset + 4) <= nBlobEnd)) {
+            quint32 nSegCount = read_uint32(nStartsOffset, bIsBigEndian);
+            qint64 nMaxSegCount = (nBlobEnd - nStartsOffset - 4) / 4;
+            qint64 nNumberOfSegments = qMin((qint64)nSegCount, nMaxSegCount);
+            nNumberOfSegments = qMin(nNumberOfSegments, (qint64)0x100);
+
+            for (qint64 i = 0; (i < nNumberOfSegments) && isPdStructNotCanceled(pPdStruct); i++) {
+                quint32 nSegInfoOffset = read_uint32(nStartsOffset + 4 + i * 4, bIsBigEndian);
+
+                if (nSegInfoOffset == 0) {
+                    continue;
+                }
+
+                qint64 nSegmentStartsOffset = nStartsOffset + nSegInfoOffset;
+
+                if ((nSegmentStartsOffset + 22) > nBlobEnd) {
+                    continue;
+                }
+
+                CHAINED_STARTS_RECORD record = {};
+                record.nStructOffset = nSegmentStartsOffset;
+                record.nSegmentIndex = (qint32)i;
+                record.starts = _read_dyld_chained_starts_in_segment(nSegmentStartsOffset);
+                record.starts.page_start[0] = 0;
+
+                qint64 nNumberOfPages = qMin((qint64)record.starts.page_count, (nBlobEnd - (nSegmentStartsOffset + 22)) / 2);
+
+                for (qint64 j = 0; j < nNumberOfPages; j++) {
+                    record.listPageStarts.append(read_uint16(nSegmentStartsOffset + 22 + j * 2, bIsBigEndian));
+                }
+
+                if (record.listPageStarts.count()) {
+                    record.starts.page_start[0] = record.listPageStarts.at(0);
+                }
+
+                listResult.append(record);
+            }
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::CHAINED_IMPORT_RECORD> XMACH::getChainedImportRecords(PDSTRUCT *pPdStruct)
+{
+    QList<CHAINED_IMPORT_RECORD> listResult;
+
+    XMACH_DEF::linkedit_data_command led = get_linkedit_data(XMACH_DEF::S_LC_DYLD_CHAINED_FIXUPS);
+
+    if ((led.datasize >= sizeof(XMACH_DEF::dyld_chained_fixups_header)) && checkOffsetSize(led.dataoff, sizeof(XMACH_DEF::dyld_chained_fixups_header))) {
+        XMACH_DEF::dyld_chained_fixups_header header = _read_dyld_chained_fixups_header(led.dataoff);
+        bool bIsBigEndian = isBigEndian();
+        qint64 nBlobEnd = qMin((qint64)led.dataoff + (qint64)led.datasize, getSize());
+
+        qint64 nEntrySize = 0;
+
+        if (header.imports_format == XMACH_DEF::S_DYLD_CHAINED_IMPORT) {
+            nEntrySize = 4;
+        } else if (header.imports_format == XMACH_DEF::S_DYLD_CHAINED_IMPORT_ADDEND) {
+            nEntrySize = 8;
+        } else if (header.imports_format == XMACH_DEF::S_DYLD_CHAINED_IMPORT_ADDEND64) {
+            nEntrySize = 16;
+        }
+
+        qint64 nImportsOffset = (qint64)led.dataoff + header.imports_offset;
+        qint64 nSymbolsOffset = (qint64)led.dataoff + header.symbols_offset;
+
+        if (nEntrySize && (nImportsOffset < nBlobEnd)) {
+            qint64 nNumberOfImports = qMin((qint64)header.imports_count, (nBlobEnd - nImportsOffset) / nEntrySize);
+            nNumberOfImports = qMin(nNumberOfImports, (qint64)XMACH_MAX_RECORDS);
+
+            for (qint64 i = 0; (i < nNumberOfImports) && isPdStructNotCanceled(pPdStruct); i++) {
+                qint64 nRowOffset = nImportsOffset + i * nEntrySize;
+
+                CHAINED_IMPORT_RECORD record = {};
+                record.nStructOffset = nRowOffset;
+                record.nIndex = (qint32)i;
+
+                if (nEntrySize == 16) {
+                    quint64 nValue = read_uint64(nRowOffset, bIsBigEndian);
+                    quint32 nOrdinal = (quint32)(nValue & 0xFFFF);
+
+                    record.nLibraryOrdinal = (nOrdinal > 0xFFF0) ? (qint32)(qint16)nOrdinal : (qint32)nOrdinal;
+                    record.bWeakImport = (nValue >> 16) & 1;
+                    record.nNameOffset = (quint32)(nValue >> 32);
+                    record.nAddend = (qint64)read_uint64(nRowOffset + 8, bIsBigEndian);
+                } else {
+                    quint32 nValue = read_uint32(nRowOffset, bIsBigEndian);
+                    quint32 nOrdinal = nValue & 0xFF;
+
+                    record.nLibraryOrdinal = (nOrdinal > 0xF0) ? (qint32)(qint8)nOrdinal : (qint32)nOrdinal;
+                    record.bWeakImport = (nValue >> 8) & 1;
+                    record.nNameOffset = nValue >> 9;
+
+                    if (nEntrySize == 8) {
+                        record.nAddend = read_int32(nRowOffset + 4, bIsBigEndian);
+                    }
+                }
+
+                qint64 nNameOffset = nSymbolsOffset + record.nNameOffset;
+
+                if ((header.symbols_format == 0) && (nNameOffset < nBlobEnd)) {
+                    record.sName = read_ansiString(nNameOffset, qMin(nBlobEnd - nNameOffset, (qint64)0x1000));
+                }
+
+                listResult.append(record);
+            }
+        }
+    }
+
+    return listResult;
+}
+
+qint32 XMACH::getChainedPointerStride(quint16 nPointerFormat)
+{
+    qint32 nResult = 0;
+
+    switch (nPointerFormat) {
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE: nResult = 8; break;
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_64:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_64_OFFSET:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_32:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_32_CACHE:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_32_FIRMWARE:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_KERNEL:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_64_KERNEL_CACHE:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_SEGMENTED: nResult = 4; break;
+        case XMACH_DEF::S_DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE: nResult = 1; break;
+    }
+
+    return nResult;
+}
+
+QMap<quint64, QString> XMACH::getDyldChainedPointerFormats()
+{
+    QMap<quint64, QString> mapResult;
+
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E, "DYLD_CHAINED_PTR_ARM64E");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_64, "DYLD_CHAINED_PTR_64");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_32, "DYLD_CHAINED_PTR_32");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_32_CACHE, "DYLD_CHAINED_PTR_32_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_32_FIRMWARE, "DYLD_CHAINED_PTR_32_FIRMWARE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_64_OFFSET, "DYLD_CHAINED_PTR_64_OFFSET");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_KERNEL, "DYLD_CHAINED_PTR_ARM64E_KERNEL");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_64_KERNEL_CACHE, "DYLD_CHAINED_PTR_64_KERNEL_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND, "DYLD_CHAINED_PTR_ARM64E_USERLAND");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_FIRMWARE, "DYLD_CHAINED_PTR_ARM64E_FIRMWARE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE, "DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND24, "DYLD_CHAINED_PTR_ARM64E_USERLAND24");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE, "DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_SEGMENTED, "DYLD_CHAINED_PTR_ARM64E_SEGMENTED");
+
+    return mapResult;
+}
+
+QMap<quint64, QString> XMACH::getDyldChainedPointerFormatsS()
+{
+    QMap<quint64, QString> mapResult;
+
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E, "ARM64E");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_64, "64");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_32, "32");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_32_CACHE, "32_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_32_FIRMWARE, "32_FIRMWARE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_64_OFFSET, "64_OFFSET");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_KERNEL, "ARM64E_KERNEL");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_64_KERNEL_CACHE, "64_KERNEL_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND, "ARM64E_USERLAND");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_FIRMWARE, "ARM64E_FIRMWARE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE, "X86_64_KERNEL_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND24, "ARM64E_USERLAND24");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE, "ARM64E_SHARED_CACHE");
+    mapResult.insert(XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_SEGMENTED, "ARM64E_SEGMENTED");
+
+    return mapResult;
+}
+
+QList<XMACH::CHAINED_FIXUP_RECORD> XMACH::getChainedFixupRecords(PDSTRUCT *pPdStruct)
+{
+    QList<CHAINED_FIXUP_RECORD> listResult;
+
+    QList<CHAINED_STARTS_RECORD> listStarts = getChainedStartsRecords(pPdStruct);
+
+    if (listStarts.isEmpty()) {
+        return listResult;
+    }
+
+    QList<CHAINED_IMPORT_RECORD> listImports = getChainedImportRecords(pPdStruct);
+    QList<SEGMENT_RECORD> listSegments = getSegmentRecords();
+
+    bool bIsBigEndian = isBigEndian();
+    qint64 nFileSize = getSize();
+    qint32 nNumberOfImports = listImports.count();
+    qint32 nNumberOfStarts = listStarts.count();
+
+    for (qint32 i = 0; (i < nNumberOfStarts) && isPdStructNotCanceled(pPdStruct); i++) {
+        const CHAINED_STARTS_RECORD &starts = listStarts.at(i);
+
+        quint16 nFormat = starts.starts.pointer_format;
+        qint64 nStride = getChainedPointerStride(nFormat);
+        bool bIs32 = (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_32);
+        bool bIsArm64e = (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E) || (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_KERNEL) ||
+                         (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND) || (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_FIRMWARE) ||
+                         (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND24);
+        bool bIs64 = (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_64) || (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_64_OFFSET);
+        bool bIsKernelCache = (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_64_KERNEL_CACHE) || (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE);
+
+        if ((!bIs32) && (!bIsArm64e) && (!bIs64) && (!bIsKernelCache)) {
+            continue;  // pointer layout not decoded (32_CACHE, 32_FIRMWARE, ARM64E_SHARED_CACHE, ARM64E_SEGMENTED, unknown)
+        }
+
+        if ((starts.nSegmentIndex >= listSegments.count()) || (starts.starts.page_size == 0)) {
+            continue;
+        }
+
+        const SEGMENT_RECORD &segment = listSegments.at(starts.nSegmentIndex);
+        quint64 nSegmentFileOffset64 = segment.bIs64 ? segment.s.segment64.fileoff : (quint64)segment.s.segment32.fileoff;
+        quint64 nSegmentFileSize64 = segment.bIs64 ? segment.s.segment64.filesize : (quint64)segment.s.segment32.filesize;
+
+        // 64-bit fileoff/filesize are untrusted: the segment must start in the file, its end is clamped to the file
+        if (nSegmentFileOffset64 >= (quint64)nFileSize) {
+            continue;
+        }
+
+        qint64 nSegmentFileOffset = (qint64)nSegmentFileOffset64;
+        qint64 nSegmentEnd = nFileSize;
+
+        if (nSegmentFileSize64 < (quint64)(nFileSize - nSegmentFileOffset)) {
+            nSegmentEnd = nSegmentFileOffset + (qint64)nSegmentFileSize64;
+        }
+        qint64 nPointerSize = bIs32 ? 4 : 8;
+        qint64 nMaxChain = (starts.starts.page_size / nStride) + 1;
+
+        qint32 nNumberOfPages = starts.listPageStarts.count();
+
+        for (qint32 j = 0; (j < nNumberOfPages) && isPdStructNotCanceled(pPdStruct); j++) {
+            quint16 nPageStart = starts.listPageStarts.at(j);
+
+            if (nPageStart == XMACH_DEF::S_DYLD_CHAINED_PTR_START_NONE) {
+                continue;
+            }
+
+            QList<quint16> listChainStarts;
+
+            if (bIs32 && (nPageStart & XMACH_DEF::S_DYLD_CHAINED_PTR_START_MULTI)) {
+                // page has several chains: the low bits index page_start[] (the extra starts follow the
+                // page_count entries), the last start of the page has START_LAST
+                qint64 nIndex = nPageStart & ~XMACH_DEF::S_DYLD_CHAINED_PTR_START_MULTI;
+                qint64 nChainStartsOffset = starts.nStructOffset + 22 + nIndex * 2;
+
+                for (qint32 k = 0; k < 0x100; k++) {
+                    if (!checkOffsetSize(nChainStartsOffset + k * 2, 2)) {
+                        break;
+                    }
+
+                    quint16 nChainStart = read_uint16(nChainStartsOffset + k * 2, bIsBigEndian);
+                    listChainStarts.append(nChainStart & ~XMACH_DEF::S_DYLD_CHAINED_PTR_START_LAST);
+
+                    if (nChainStart & XMACH_DEF::S_DYLD_CHAINED_PTR_START_LAST) {
+                        break;
+                    }
+                }
+            } else {
+                listChainStarts.append(nPageStart);
+            }
+
+            qint32 nNumberOfChains = listChainStarts.count();
+
+            for (qint32 k = 0; k < nNumberOfChains; k++) {
+                qint64 nPointerOffset = nSegmentFileOffset + (qint64)j * starts.starts.page_size + listChainStarts.at(k);
+
+                for (qint64 l = 0; l < nMaxChain; l++) {
+                    if ((listResult.count() >= XMACH_MAX_RECORDS) || (nPointerOffset < nSegmentFileOffset) || ((nPointerOffset + nPointerSize) > nSegmentEnd)) {
+                        break;
+                    }
+
+                    CHAINED_FIXUP_RECORD record = {};
+                    record.nOffset = nPointerOffset;
+                    record.nSegmentIndex = starts.nSegmentIndex;
+                    record.nPageIndex = j;
+                    record.nPointerFormat = nFormat;
+
+                    quint64 nValue = bIs32 ? (quint64)read_uint32(nPointerOffset, bIsBigEndian) : read_uint64(nPointerOffset, bIsBigEndian);
+                    record.nRawValue = nValue;
+
+                    if (bIs32) {
+                        record.bIsBind = (nValue >> 31) & 1;
+                        record.nNext = (nValue >> 26) & 0x1F;
+
+                        if (record.bIsBind) {
+                            record.nOrdinal = nValue & 0xFFFFF;
+                            record.nAddend = (nValue >> 20) & 0x3F;
+                        } else {
+                            record.nTarget = nValue & 0x3FFFFFF;
+                        }
+                    } else if (bIs64) {
+                        record.bIsBind = (nValue >> 63) & 1;
+                        record.nNext = (nValue >> 51) & 0xFFF;
+
+                        if (record.bIsBind) {
+                            record.nOrdinal = nValue & 0xFFFFFF;
+                            record.nAddend = (nValue >> 24) & 0xFF;
+                        } else {
+                            record.nTarget = nValue & 0xFFFFFFFFFULL;
+                            record.nHigh8 = (nValue >> 36) & 0xFF;
+                        }
+                    } else if (bIsKernelCache) {
+                        record.bIsAuth = (nValue >> 63) & 1;
+                        record.nNext = (nValue >> 51) & 0xFFF;
+                        record.nTarget = nValue & 0x3FFFFFFF;
+                        record.nHigh8 = (nValue >> 30) & 0x3;  // cacheLevel
+                        record.nDiversity = (nValue >> 32) & 0xFFFF;
+                        record.bAddrDiv = (nValue >> 48) & 1;
+                        record.nKey = (nValue >> 49) & 0x3;
+                    } else {
+                        bool bBind24 = (nFormat == XMACH_DEF::S_DYLD_CHAINED_PTR_ARM64E_USERLAND24);
+
+                        record.bIsAuth = (nValue >> 63) & 1;
+                        record.bIsBind = (nValue >> 62) & 1;
+                        record.nNext = (nValue >> 51) & 0x7FF;
+
+                        if (record.bIsAuth) {
+                            record.nDiversity = (nValue >> 32) & 0xFFFF;
+                            record.bAddrDiv = (nValue >> 48) & 1;
+                            record.nKey = (nValue >> 49) & 0x3;
+
+                            if (record.bIsBind) {
+                                record.nOrdinal = bBind24 ? (nValue & 0xFFFFFF) : (nValue & 0xFFFF);
+                            } else {
+                                record.nTarget = nValue & 0xFFFFFFFF;
+                            }
+                        } else {
+                            if (record.bIsBind) {
+                                record.nOrdinal = bBind24 ? (nValue & 0xFFFFFF) : (nValue & 0xFFFF);
+
+                                quint64 nAddend19 = (nValue >> 32) & 0x7FFFF;
+
+                                if (nAddend19 & 0x40000) {
+                                    nAddend19 |= 0xFFFFFFFFFFF80000ULL;
+                                }
+
+                                record.nAddend = (qint64)nAddend19;
+                            } else {
+                                record.nTarget = nValue & 0x7FFFFFFFFFFULL;
+                                record.nHigh8 = (nValue >> 43) & 0xFF;
+                            }
+                        }
+                    }
+
+                    if (record.bIsBind && (record.nOrdinal < (quint32)nNumberOfImports)) {
+                        record.sSymbol = listImports.at(record.nOrdinal).sName;
+                    }
+
+                    listResult.append(record);
+
+                    if (record.nNext == 0) {
+                        break;
+                    }
+
+                    nPointerOffset += (qint64)record.nNext * nStride;
+                }
+            }
+        }
+    }
+
+    return listResult;
+}
+
+QList<XMACH::FUNCTION_RECORD> XMACH::getFunctionRecords(qint64 nOffset, qint64 nSize, PDSTRUCT *pPdStruct)
+{
+    QList<FUNCTION_RECORD> listRecords;
+
+    XBinary::_MEMORY_MAP memoryMap = getMemoryMap();
+
+    qint64 nRawOffset = 0;
+    qint64 nEnd = nOffset + nSize;
+
+    if ((nOffset < 0) || (nSize <= 0)) {
+        return listRecords;
+    }
+
+    for (qint64 nCurrentOffset = nOffset; (nCurrentOffset < nEnd) && (listRecords.count() < XMACH_MAX_RECORDS) && isPdStructNotCanceled(pPdStruct);) {
+        PACKED_UINT uleb128 = read_uleb128(nCurrentOffset, nEnd - nCurrentOffset);
+
+        // read_uleb128 gives nByteSize == 0 past the end of the file: stop instead of looping in place
+        if ((!uleb128.bIsValid) || (uleb128.nByteSize <= 0)) {
+            break;
+        }
+
+        if ((uleb128.nValue == 0) && (nCurrentOffset != nOffset)) {
+            break;
+        }
+
+        nRawOffset += uleb128.nValue;
+
+        FUNCTION_RECORD record = {};
+        record.nValue = uleb128.nValue;
+        record.nDataOffset = nCurrentOffset;
+        record.nDataSize = uleb128.nByteSize;
+        record.nFunctionOffset = nRawOffset;
+        record.nFunctionAddress = offsetToAddress(&memoryMap, nRawOffset);
+
+        listRecords.append(record);
+
+        nCurrentOffset += uleb128.nByteSize;
+    }
+
+    return listRecords;
 }
 
 XBinary *XMACH::createInstance(QIODevice *pDevice, bool bIsImage, XADDR nModuleAddress)

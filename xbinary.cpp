@@ -14970,6 +14970,34 @@ QSet<XBinary::FT> XBinary::getFileTypes(quint32 nFTFlags)
                                 ((nArchOffset & nAlignmentMask) == 0) && (nArchOffset <= nUnsignedFileSize) && (nArchSize <= (nUnsignedFileSize - nArchOffset));
                 }
 
+                if (!bFatValid) {
+                    // Damaged universal file (cut arch table or a slice past the end of the file): keep it
+                    // a Mach-O FAT when the first entry fits and names a real CPU. A Java class (same magic)
+                    // has a constant-pool tag there, so its "cputype" has bits 8..15 set and never matches.
+                    const qint64 nFirstRecordOffset = sizeof(XMACH_DEF::fat_header);
+
+                    if ((nFatRecords > 0) && (nFatRecords <= nMaxFatRecords) && (nSize >= (nFirstRecordOffset + nFatRecordSize))) {
+                        const quint32 nCpuType = read_uint32(nFirstRecordOffset, bFatBigEndian);
+                        const quint64 nArchOffset =
+                            bFat64 ? read_uint64(nFirstRecordOffset + 8, bFatBigEndian) : read_uint32(nFirstRecordOffset + 8, bFatBigEndian);
+                        const quint32 nAlign = read_uint32(nFirstRecordOffset + (bFat64 ? 24 : 16), bFatBigEndian);
+                        const quint32 nReserved = bFat64 ? read_uint32(nFirstRecordOffset + 28, bFatBigEndian) : 0;
+                        const bool bKnownCpu = (nCpuType == XMACH_DEF::S_CPU_TYPE_VAX) || (nCpuType == XMACH_DEF::S_CPU_TYPE_MC680x0) ||
+                                               (nCpuType == XMACH_DEF::S_CPU_TYPE_I386) || (nCpuType == XMACH_DEF::S_CPU_TYPE_X86_64) ||
+                                               (nCpuType == XMACH_DEF::S_CPU_TYPE_MIPS) || (nCpuType == XMACH_DEF::S_CPU_TYPE_HPPA) ||
+                                               (nCpuType == XMACH_DEF::S_CPU_TYPE_ARM) || (nCpuType == XMACH_DEF::S_CPU_TYPE_ARM64) ||
+                                               (nCpuType == XMACH_DEF::S_CPU_TYPE_ARM64_32) || (nCpuType == XMACH_DEF::S_CPU_TYPE_MC88000) ||
+                                               (nCpuType == XMACH_DEF::S_CPU_TYPE_SPARC) || (nCpuType == XMACH_DEF::S_CPU_TYPE_I860) ||
+                                               (nCpuType == XMACH_DEF::S_CPU_TYPE_POWERPC) || (nCpuType == XMACH_DEF::S_CPU_TYPE_POWERPC64);
+
+                        if (bKnownCpu && (nAlign <= 63) && (nReserved == 0) && (nArchOffset >= nFatTableEnd)) {
+                            if (nFTFlags & FT_FLAG_ARCHIVES) stResult.insert(FT_ARCHIVE);
+                            stResult.insert(FT_MACHOFAT);
+                            bAllFound = true;
+                        }
+                    }
+                }
+
                 if (bFatValid) {
                     if (nFTFlags & FT_FLAG_ARCHIVES) stResult.insert(FT_ARCHIVE);
                     stResult.insert(FT_MACHOFAT);

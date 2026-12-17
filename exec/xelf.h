@@ -99,6 +99,181 @@ public:
         STRUCTID_ELF_INTERP,
     };
 
+    // Notes iterator over PT_NOTE and SHT_NOTE (all notes, typed views below)
+    struct NOTE_RECORD {
+        qint64 nOffset;      // file offset of the note header
+        qint64 nSize;        // header + name + descriptor, padded
+        quint32 nNameSize;   // n_namesz
+        quint32 nDescSize;   // n_descsz
+        quint32 nType;       // n_type
+        QString sName;       // owner name
+        qint64 nDataOffset;  // descriptor offset
+        qint64 nDataSize;    // descriptor size (n_descsz)
+        quint32 nAlign;      // 4 or 8
+        bool bIsSection;     // from SHT_NOTE (true) or PT_NOTE (false)
+        qint32 nSourceIndex; // section or program header index
+    };
+
+    struct NOTE_GNU_ABI_TAG {
+        bool bIsValid;
+        quint32 nOS;
+        quint32 nMajor;
+        quint32 nMinor;
+        quint32 nSubMinor;
+    };
+
+    struct NOTE_GNU_BUILD_ID {
+        bool bIsValid;
+        QByteArray baBuildId;
+        QString sBuildId;  // lower case hex
+    };
+
+    struct NOTE_GNU_PROPERTY {
+        qint64 nOffset;      // offset of pr_type
+        quint32 nType;       // pr_type
+        quint32 nDataSize;   // pr_datasz
+        qint64 nDataOffset;  // offset of pr_data
+        quint64 nValue;      // pr_data as integer when pr_datasz is 4 or 8, else 0
+    };
+
+    struct NOTE_PRSTATUS {
+        bool bIsValid;
+        qint32 nSigNo;
+        qint32 nSigCode;
+        qint32 nSigErrno;
+        quint16 nCurSig;
+        quint64 nSigPend;
+        quint64 nSigHold;
+        quint32 nPid;
+        quint32 nPPid;
+        quint32 nPGrp;
+        quint32 nSid;
+        quint64 nUTimeSec;
+        quint64 nUTimeUSec;
+        quint64 nSTimeSec;
+        quint64 nSTimeUSec;
+        quint64 nCUTimeSec;
+        quint64 nCUTimeUSec;
+        quint64 nCSTimeSec;
+        quint64 nCSTimeUSec;
+        qint64 nRegOffset;  // pr_reg file offset
+        qint64 nRegSize;    // pr_reg size in bytes
+        qint32 nFpValid;    // pr_fpvalid, -1 when outside the descriptor
+    };
+
+    struct NOTE_PRPSINFO {
+        bool bIsValid;
+        quint8 nState;
+        quint8 nSName;
+        quint8 nZomb;
+        qint8 nNice;
+        quint64 nFlag;
+        quint32 nUid;
+        quint32 nGid;
+        quint32 nPid;
+        quint32 nPPid;
+        quint32 nPGrp;
+        quint32 nSid;
+        QString sFileName;  // pr_fname
+        QString sPsArgs;    // pr_psargs
+    };
+
+    struct NOTE_AUXV_RECORD {
+        qint64 nOffset;
+        quint64 nType;
+        quint64 nValue;
+    };
+
+    struct NOTE_FILE_RECORD {
+        quint64 nStart;
+        quint64 nEnd;
+        quint64 nFileOffset;  // in pages
+        QString sFileName;
+    };
+
+    struct NOTE_FILE {
+        bool bIsValid;
+        quint64 nCount;
+        quint64 nPageSize;
+        QList<NOTE_FILE_RECORD> listRecords;
+    };
+
+    enum RELOC_SOURCE {
+        RELOC_SOURCE_UNKNOWN = 0,
+        RELOC_SOURCE_SECTION,
+        RELOC_SOURCE_DT_REL,
+        RELOC_SOURCE_DT_RELA,
+        RELOC_SOURCE_DT_JMPREL,
+        RELOC_SOURCE_DT_RELR
+    };
+
+    struct RELOC_RECORD {
+        qint64 nOffset;            // file offset of the entry (RELR: of the encoding word)
+        quint32 nSource;           // RELOC_SOURCE
+        qint32 nTableIndex;        // section index of the table, -1 for DT_* tables
+        bool bIsRela;
+        bool bIsRelr;
+        XADDR nAddress;            // r_offset (RELR: expanded address)
+        quint64 nInfo;             // r_info as stored
+        quint32 nType;             // relocation type (MIPS64: type | type2 << 8 | type3 << 16)
+        quint32 nSymbol;           // symbol index
+        qint64 nAddend;            // r_addend (RELA only)
+        QString sTypeName;         // R_... name, empty when unknown
+        QString sSymbolName;       // symbol name (section name for STT_SECTION symbols)
+        qint32 nTargetSection;     // sh_info of the table, -1 when none
+        QString sTargetSectionName;
+    };
+
+    struct SYMBOL_RECORD {
+        qint64 nOffset;        // file offset of the entry
+        qint32 nTableIndex;    // section index of the table, -1 for DT_SYMTAB
+        quint32 nIndex;        // index inside the table
+        quint32 nName;         // st_name
+        QString sName;
+        quint64 nValue;        // st_value
+        quint64 nSize;         // st_size
+        quint8 nInfo;          // st_info
+        quint8 nOther;         // st_other
+        quint8 nBind;          // ELF_ST_BIND
+        quint8 nType;          // ELF_ST_TYPE
+        quint8 nVisibility;    // ELF_ST_VISIBILITY
+        quint16 nShndx;        // st_shndx as stored
+        quint32 nSectionIndex; // st_shndx, or the SHT_SYMTAB_SHNDX entry for SHN_XINDEX
+        bool bIsXIndex;
+        bool bHasVersion;      // a versym entry exists for this symbol
+        quint16 nVersym;       // raw versym value
+        bool bVersionHidden;   // VERSYM_HIDDEN bit
+        QString sVersion;      // version name (verdef or verneed), empty for local/global
+    };
+
+    struct VERDEF_RECORD {
+        qint64 nOffset;
+        XELF_DEF::Elf_Verdef verdef;
+        QList<QString> listNames;  // vda_name strings, first is the version name
+    };
+
+    struct VERNAUX_RECORD {
+        qint64 nOffset;
+        XELF_DEF::Elf_Vernaux vernaux;
+        QString sName;
+    };
+
+    struct VERNEED_RECORD {
+        qint64 nOffset;
+        XELF_DEF::Elf_Verneed verneed;
+        QString sFile;
+        QList<VERNAUX_RECORD> listAux;
+    };
+
+    struct DYNAMIC_RECORD {
+        qint64 nOffset;
+        qint64 nTag;
+        quint64 nValue;
+        QString sTagName;  // DT_... name, empty when unknown
+        bool bIsString;    // value is an offset into the dynamic string table
+        QString sString;   // resolved string for string tags
+    };
+
     XELF(QIODevice *pDevice = nullptr, bool bIsImage = false, XADDR nModuleAddress = -1);
     ~XELF();
 
@@ -501,6 +676,54 @@ public:
     FIXDUMP_OPTIONS getFixDumpOptions(PDSTRUCT *pPdStruct = nullptr);
 
     QByteArray getHeaders();
+
+    // Notes (PT_NOTE and SHT_NOTE) and typed note views
+    QList<NOTE_RECORD> getNoteRecords(bool bSegments = true, bool bSections = true, PDSTRUCT *pPdStruct = nullptr);
+    QList<NOTE_RECORD> getNoteRecords(QList<XELF_DEF::Elf_Phdr> *pListProgramHeaders, QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, PDSTRUCT *pPdStruct = nullptr);
+    QList<NOTE_RECORD> _getNoteRecords(qint64 nOffset, qint64 nSize, quint32 nAlign, bool bIsBigEndian, PDSTRUCT *pPdStruct = nullptr);
+    NOTE_GNU_ABI_TAG _readNoteGnuAbiTag(const NOTE_RECORD &noteRecord);
+    NOTE_GNU_BUILD_ID _readNoteGnuBuildId(const NOTE_RECORD &noteRecord);
+    QList<NOTE_GNU_PROPERTY> _readNoteGnuProperties(const NOTE_RECORD &noteRecord, PDSTRUCT *pPdStruct = nullptr);
+    NOTE_PRSTATUS _readNotePrStatus(const NOTE_RECORD &noteRecord);
+    NOTE_PRPSINFO _readNotePrPsInfo(const NOTE_RECORD &noteRecord);
+    QList<NOTE_AUXV_RECORD> _readNoteAuxv(const NOTE_RECORD &noteRecord, PDSTRUCT *pPdStruct = nullptr);
+    NOTE_FILE _readNoteFile(const NOTE_RECORD &noteRecord, PDSTRUCT *pPdStruct = nullptr);
+    static QMap<quint64, QString> getNoteTypesGNUS();
+    static QMap<quint64, QString> getNoteTypesCoreS();
+    static QMap<quint64, QString> getGnuPropertyTypesS();
+
+    // Relocations: REL, RELA and RELR from sections or from DT_* tags
+    QList<RELOC_RECORD> getRelocRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<RELOC_RECORD> getRelocRecordsFromSections(QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, PDSTRUCT *pPdStruct = nullptr);
+    QList<RELOC_RECORD> getRelocRecordsFromDynamic(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, PDSTRUCT *pPdStruct = nullptr);
+    QList<XADDR> _expandRelr(qint64 nOffset, qint64 nSize, bool bIs64, bool bIsBigEndian, PDSTRUCT *pPdStruct = nullptr);
+    static QMap<quint64, QString> getRelTypes(quint16 nMachine);
+    static QMap<quint64, QString> getRelTypesS(quint16 nMachine);
+    static QString getRelTypeName(quint16 nMachine, quint32 nType);
+
+    // Symbols with all raw fields, SHN_XINDEX and symbol versions
+    QList<SYMBOL_RECORD> getSymbolRecords(quint32 nSectionType, PDSTRUCT *pPdStruct = nullptr);
+    QList<SYMBOL_RECORD> getSymbolRecords(QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, qint32 nSection, PDSTRUCT *pPdStruct = nullptr);
+    QList<SYMBOL_RECORD> getDynamicSymbolRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<SYMBOL_RECORD> getDynamicSymbolRecords(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, PDSTRUCT *pPdStruct = nullptr);
+    qint64 getDynamicSymbolCount(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, PDSTRUCT *pPdStruct = nullptr);
+    QList<VERDEF_RECORD> getVerdefRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<VERNEED_RECORD> getVerneedRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<quint16> getVersymList(PDSTRUCT *pPdStruct = nullptr);
+    QList<VERDEF_RECORD> _getVerdefRecords(qint64 nOffset, qint64 nSize, quint32 nCount, qint64 nStringTableOffset, qint64 nStringTableSize, PDSTRUCT *pPdStruct = nullptr);
+    QList<VERNEED_RECORD> _getVerneedRecords(qint64 nOffset, qint64 nSize, quint32 nCount, qint64 nStringTableOffset, qint64 nStringTableSize,
+                                             PDSTRUCT *pPdStruct = nullptr);
+    QList<quint16> _getVersymList(qint64 nOffset, qint64 nCount, PDSTRUCT *pPdStruct = nullptr);
+    static QMap<quint32, QString> getVersionNames(QList<VERDEF_RECORD> *pListVerdefs, QList<VERNEED_RECORD> *pListVerneeds);
+    static QMap<quint64, QString> getStVisibilitiesS();
+
+    // Dynamic section with tag names and string values (PT_DYNAMIC, else SHT_DYNAMIC)
+    QList<TAG_STRUCT> getTagStructsFromSections(QList<XELF_DEF::Elf_Shdr> *pListSectionHeaders, PDSTRUCT *pPdStruct = nullptr);
+    QList<DYNAMIC_RECORD> getDynamicRecords(PDSTRUCT *pPdStruct = nullptr);
+    QList<DYNAMIC_RECORD> getDynamicRecords(_MEMORY_MAP *pMemoryMap, QList<TAG_STRUCT> *pListTagStructs, qint64 nStringTableOffset, qint64 nStringTableSize,
+                                            PDSTRUCT *pPdStruct = nullptr);
+    static QString getDynamicTagName(qint64 nTag, quint16 nMachine);
+    static bool isDynamicTagString(qint64 nTag);
 
     static const QString PREFIX_ET;
     static const QString PREFIX_EM;

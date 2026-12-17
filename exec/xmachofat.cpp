@@ -551,6 +551,77 @@ bool XMACHOFat::isArchitectureValid(qint32 nIndex)
     return _readArchitectureRecord(nIndex, &architecture) && _isArchitectureRangeValid(architecture);
 }
 
+QList<XMACHOFat::SLICE_RECORD> XMACHOFat::getSliceRecords(PDSTRUCT *pPdStruct)
+{
+    QList<SLICE_RECORD> listResult;
+
+    bool bIs64 = false;
+    bool bIsBigEndian = false;
+
+    if (!_getFatFormat(&bIs64, &bIsBigEndian)) {
+        return listResult;
+    }
+
+    quint32 nNumberOfRecords = read_uint32(offsetof(XMACH_DEF::fat_header, nfat_arch), bIsBigEndian);
+
+    if (nNumberOfRecords > MACHOFAT_MAX_ARCHITECTURES) {
+        nNumberOfRecords = MACHOFAT_MAX_ARCHITECTURES;
+    }
+
+    const qint64 nRecordSize = _getArchitectureRecordSize();
+    QIODevice *pDevice = getDevice();
+
+    // _readArchitectureRecord stops at the first entry that does not fit in the file (cut table)
+    for (quint32 i = 0; (i < nNumberOfRecords) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
+        ARCHITECTURE_RECORD architecture = {};
+
+        if (!_readArchitectureRecord((qint32)i, &architecture)) {
+            break;
+        }
+
+        SLICE_RECORD record = {};
+        record.nIndex = (qint32)i;
+        record.nStructOffset = (qint64)sizeof(XMACH_DEF::fat_header) + (qint64)i * nRecordSize;
+        record.cputype = architecture.cputype;
+        record.cpusubtype = architecture.cpusubtype;
+        record.offset = architecture.offset;
+        record.size = architecture.size;
+        record.align = architecture.align;
+        record.reserved = architecture.reserved;
+        record.sArch = XMACH::_getArch(architecture.cputype, architecture.cpusubtype);
+        record.bIsRangeValid = _isArchitectureRangeValid(architecture);
+
+        if (record.bIsRangeValid && pDevice) {
+            SubDevice subDevice(pDevice, (qint64)record.offset, (qint64)record.size);
+
+            if (subDevice.open(QIODevice::ReadOnly)) {
+                XMACH xmach(&subDevice);
+                record.bIsMachO = xmach.isValid(pPdStruct);
+
+                subDevice.close();
+            }
+        }
+
+        listResult.append(record);
+    }
+
+    return listResult;
+}
+
+qint32 XMACHOFat::getNumberOfDeclaredArchitectures()
+{
+    qint32 nResult = 0;
+
+    bool bIs64 = false;
+    bool bIsBigEndian = false;
+
+    if (_getFatFormat(&bIs64, &bIsBigEndian)) {
+        nResult = (qint32)qMin(read_uint32(offsetof(XMACH_DEF::fat_header, nfat_arch), bIsBigEndian), (quint32)0x7FFFFFFF);
+    }
+
+    return nResult;
+}
+
 QList<XBinary::XFHEADER> XMACHOFat::getXFHeaders(const XFSTRUCT &xfStruct, PDSTRUCT *pPdStruct)
 {
     QList<XBinary::XFHEADER> listResult;
