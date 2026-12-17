@@ -27,6 +27,7 @@
 #include <QDebug>
 #include <QDeadlineTimer>
 #include <QFileDevice>
+#include <QPointer>
 #include <QSaveFile>
 #include <QTemporaryDir>
 #include <QTimeZone>
@@ -5940,7 +5941,13 @@ qint64 XBinary::read_array_process(qint64 nOffset, char *pBuffer, qint64 nMaxSiz
         return 0;
     }
 
-    nResult = safeReadData(m_pDevice, nOffset, pBuffer, nMaxSize, pPdStruct);  // Check for read large files
+    if (m_bTrackReadFailures) {
+        QPointer<XBinary> guard(this);
+        nResult = safeReadData(m_pDevice, nOffset, pBuffer, nMaxSize, pPdStruct);
+        if (guard && nMaxSize > 0 && nResult != nMaxSize) ++guard->m_nReadFailureGeneration;
+    } else {
+        nResult = safeReadData(m_pDevice, nOffset, pBuffer, nMaxSize, pPdStruct);
+    }
 
     return nResult;
 }
@@ -5953,7 +5960,13 @@ qint64 XBinary::read_array(qint64 nOffset, char *pBuffer, qint64 nMaxSize)
         return 0;
     }
 
-    nResult = _readDataSimple(m_pDevice, nOffset, pBuffer, nMaxSize);  // Check for read large files
+    if (m_bTrackReadFailures) {
+        QPointer<XBinary> guard(this);
+        nResult = _readDataSimple(m_pDevice, nOffset, pBuffer, nMaxSize);
+        if (guard && nMaxSize > 0 && nResult != nMaxSize) ++guard->m_nReadFailureGeneration;
+    } else {
+        nResult = _readDataSimple(m_pDevice, nOffset, pBuffer, nMaxSize);
+    }
 
     return nResult;
 }

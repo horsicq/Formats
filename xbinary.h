@@ -3877,6 +3877,9 @@ public:
 
     QIODevice *getDevice();
     quint64 getDeviceGeneration() const;
+    // Optional conservative serial for callers that cache read results.
+    void setReadFailureTracking(bool enabled) { m_bTrackReadFailures = enabled; }
+    quint64 getReadFailureGeneration() const { return m_nReadFailureGeneration; }
 
     virtual bool isValid(PDSTRUCT *pPdStruct = nullptr);
     static bool isValid(QIODevice *pDevice, bool bIsImage = false, XADDR nModuleAddress = -1, PDSTRUCT *pPdStruct = nullptr);
@@ -4568,6 +4571,8 @@ private:
     // with a dangling pointer.
     QIODevice *m_pDevice = nullptr;
     quint64 m_nDeviceGeneration;
+    quint64 m_nReadFailureGeneration = 0;
+    bool m_bTrackReadFailures = false;
     const char *m_pConstMemory;
     QString m_sFileName;
     // Filename construction owns this QFile independently of whichever
