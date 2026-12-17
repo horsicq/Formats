@@ -21,6 +21,13 @@
 #include "xne.h"
 
 namespace {
+// Name bytes up to the first zero byte: what QString::fromLatin1(QByteArray) returns with Qt 5. Qt 6 keeps the bytes
+// after a zero, so names read with Qt 6 differed (NE resource names, export names).
+QString neBytesToName(const QByteArray &baData)
+{
+    return QString::fromLatin1(baData.constData(), (qint32)qstrnlen(baData.constData(), (size_t)baData.size()));
+}
+
 QString readNePascalString(XNE *pNe, qint64 nOffset)
 {
     if (!pNe->checkOffsetSize(nOffset, 1)) {
@@ -32,7 +39,7 @@ QString readNePascalString(XNE *pNe, qint64 nOffset)
         return QString();
     }
 
-    return QString::fromLatin1(pNe->read_array(nOffset + 1, nLength));
+    return neBytesToName(pNe->read_array(nOffset + 1, nLength));
 }
 
 void readNeNameTable(XNE *pNe, QMap<quint16, QString> *pMapNames, qint64 nOffset, qint64 nSize)
@@ -53,7 +60,7 @@ void readNeNameTable(XNE *pNe, QMap<quint16, QString> *pMapNames, qint64 nOffset
             break;
         }
 
-        const QString sName = QString::fromLatin1(pNe->read_array(nOffset, nLength));
+        const QString sName = neBytesToName(pNe->read_array(nOffset, nLength));
         nOffset += nLength;
         const quint16 nOrdinal = pNe->read_uint16(nOffset);
         nOffset += 2;
@@ -62,6 +69,20 @@ void readNeNameTable(XNE *pNe, QMap<quint16, QString> *pMapNames, qint64 nOffset
             pMapNames->insert(nOrdinal, sName);
         }
     }
+}
+
+QString readNePascalName(XNE *pNe, qint64 nOffset)
+{
+    if (!pNe->checkOffsetSize(nOffset, 1)) {
+        return QString();
+    }
+
+    const quint8 nLength = pNe->read_uint8(nOffset);
+    if ((nLength == 0) || !pNe->checkOffsetSize(nOffset + 1, nLength)) {
+        return QString();
+    }
+
+    return neBytesToName(pNe->read_array(nOffset + 1, nLength));
 }
 
 QString readNeResourceName(XNE *pNe, qint64 nTableOffset, quint16 nID)
@@ -76,7 +97,7 @@ QString readNeResourceName(XNE *pNe, qint64 nTableOffset, quint16 nID)
     }
 
     const quint8 nLength = pNe->read_uint8(nOffset);
-    return pNe->checkOffsetSize(nOffset + 1, nLength) ? QString::fromLatin1(pNe->read_array(nOffset + 1, nLength)) : QString();
+    return pNe->checkOffsetSize(nOffset + 1, nLength) ? neBytesToName(pNe->read_array(nOffset + 1, nLength)) : QString();
 }
 }  // namespace
 
@@ -970,9 +991,14 @@ QVector<XBinary::XIMPORT_STRUCT> XNE::getImportStructs()
 
     const QList<XNE_DEF::NE_SEGMENT> listSegments = getSegmentList();
     const quint16 nShift = getImageOS2Header_align();
+    // Relocation blocks never share bytes in a valid file, so the records visited stay below file size / 8. Real
+    // files with a garbage count in one segment exceed it a little (TSENG.DRV: 32823 for 24576); overlapping blocks
+    // of a damaged file must not multiply: cap at file size / 8 + 0x10000.
+    const qint64 nMaxRecords = getSize() / 8 + 0x10000;
+    qint64 nVisitedRecords = 0;
 
     if (nShift <= 47) {
-        for (qint32 i = 0; i < listSegments.count(); ++i) {
+        for (qint32 i = 0; (i < listSegments.count()) && (nVisitedRecords < nMaxRecords); ++i) {
             const XNE_DEF::NE_SEGMENT &segment = listSegments.at(i);
 
             // NSRELOC: the relocation count and eight-byte records follow the segment data.
@@ -993,7 +1019,8 @@ QVector<XBinary::XIMPORT_STRUCT> XNE::getImportStructs()
                 continue;
             }
 
-            for (quint16 j = 0; j < nRelocationCount; ++j) {
+            for (quint16 j = 0; (j < nRelocationCount) && (nVisitedRecords < nMaxRecords); ++j) {
+                nVisitedRecords++;
                 const qint64 nRecordOffset = nRelocationsOffset + 2 + (qint64)j * 8;
                 const quint8 nFlags = read_uint8(nRecordOffset + 1);
                 const quint8 nTargetType = nFlags & 0x03;
@@ -1104,7 +1131,10 @@ QVector<XBinary::XEXPORT_STRUCT> XNE::getExportStructs()
             record.sFunction = mapNames.value(nOrdinal, QString("Ordinal_%1").arg(nOrdinal));
             record.nOrdinal = nOrdinal;
 
-            if ((nShift <= 47) && (nSegment > 0) && (nSegment <= listSegments.count())) {
+            if (nBundleType == XNE_DEF::S_ENTRY_BUNDLE_CONSTANT) {
+                // Constant entry: the word is an absolute value, not an offset in segment 0xFE
+                record.nAddress = (XADDR)-1;
+            } else if ((nShift <= 47) && (nSegment > 0) && (nSegment <= listSegments.count())) {
                 const XNE_DEF::NE_SEGMENT &segment = listSegments.at(nSegment - 1);
                 record.nOffset = (((qint64)segment.dwFileOffset) << nShift) + nFunctionOffset;
             }
@@ -1121,6 +1151,38 @@ QVector<XBinary::XRESOURCE_STRUCT> XNE::getResourceStructs()
 {
     QVector<XRESOURCE_STRUCT> listResult;
     const qint64 nTableOffset = getResourceTableOffset();
+    // One memory map for all records (offsetToAddress(qint64) builds a new map per call)
+    _MEMORY_MAP memoryMap = {};
+    bool bMemoryMap = false;
+
+    if (isOS2ResourceTable()) {
+        // OS/2 layout: (typeID, nameID) pairs, payload = one segment each
+        QList<NE_OS2_RESOURCE_RECORD> listOS2 = getOS2Resources();
+
+        for (qint32 i = 0; i < listOS2.count(); i++) {
+            const NE_OS2_RESOURCE_RECORD &os2Record = listOS2.at(i);
+
+            if (!checkOffsetSize(os2Record.nFileOffset, os2Record.nFileSize)) {
+                continue;
+            }
+
+            XRESOURCE_STRUCT record = {};
+            record.nOffset = os2Record.nFileOffset;
+            record.nSize = os2Record.nFileSize;
+            if (!bMemoryMap) {
+                memoryMap = getMemoryMap();
+                bMemoryMap = true;
+            }
+
+            record.nAddress = offsetToAddress(&memoryMap, os2Record.nFileOffset);
+            record.nType = os2Record.nTypeID;
+            record.nID = os2Record.nNameID;
+            record.sName = QString("Resource_%1").arg(os2Record.nNameID);
+            listResult.append(record);
+        }
+
+        return listResult;
+    }
 
     if (!checkOffsetSize(nTableOffset, 2)) {
         return listResult;
@@ -1161,7 +1223,12 @@ QVector<XBinary::XRESOURCE_STRUCT> XNE::getResourceStructs()
             XRESOURCE_STRUCT record = {};
             record.nOffset = nResourceOffset;
             record.nSize = nResourceSize;
-            record.nAddress = offsetToAddress(nResourceOffset);
+            if (!bMemoryMap) {
+                memoryMap = getMemoryMap();
+                bMemoryMap = true;
+            }
+
+            record.nAddress = offsetToAddress(&memoryMap, nResourceOffset);
             record.nType = (nTypeID & 0x8000) ? (nTypeID & 0x7FFF) : 0;
             record.nID = (nNameID & 0x8000) ? (nNameID & 0x7FFF) : 0;
             record.sName = readNeResourceName(this, nTableOffset, nNameID);
@@ -1217,6 +1284,567 @@ XNE_DEF::NE_SEGMENT XNE::_read_NE_SEGMENT(qint64 nOffset)
     result.dwMinAllocSize = read_uint16(nOffset + offsetof(XNE_DEF::NE_SEGMENT, dwMinAllocSize));
 
     return result;
+}
+
+bool XNE::isImageOS2HeaderComplete()
+{
+    qint64 nOffset = getImageOS2HeaderOffset();
+
+    return (nOffset != -1) && checkOffsetSize(nOffset, (qint64)sizeof(XNE_DEF::IMAGE_OS2_HEADER));
+}
+
+quint16 XNE::getSegmentShift()
+{
+    quint16 nResult = getImageOS2Header_align();
+
+    if (nResult == 0) {
+        nResult = 9;  // 0 means the default 512-byte sectors
+    }
+
+    return nResult;
+}
+
+qint64 XNE::getSegmentFileOffset(const XNE_DEF::NE_SEGMENT &segment)
+{
+    qint64 nResult = -1;
+    quint16 nShift = getSegmentShift();
+
+    if ((segment.dwFileOffset != 0) && (nShift <= 47)) {
+        nResult = ((qint64)segment.dwFileOffset) << nShift;
+    }
+
+    return nResult;
+}
+
+qint64 XNE::getSegmentFileSize(const XNE_DEF::NE_SEGMENT &segment)
+{
+    qint64 nResult = 0;
+
+    if (segment.dwFileOffset != 0) {
+        nResult = segment.dwFileSize ? segment.dwFileSize : 0x10000;
+    }
+
+    return nResult;
+}
+
+QList<XNE::NE_NAME_RECORD> XNE::_getNameTable(qint64 nOffset, qint64 nSize, PDSTRUCT *pPdStruct)
+{
+    QList<NE_NAME_RECORD> listResult;
+
+    if (!_isOffsetValid(nOffset) || (nSize <= 0)) {
+        return listResult;
+    }
+
+    qint64 nEnd = getSize();
+
+    if (nSize < (nEnd - nOffset)) {
+        nEnd = nOffset + nSize;
+    }
+
+    qint32 nGuard = 0;
+
+    while ((nOffset < nEnd) && (nGuard++ < 0x10000) && isPdStructNotCanceled(pPdStruct)) {
+        quint8 nLength = read_uint8(nOffset);
+
+        if (nLength == 0) {
+            break;
+        }
+
+        // The entry starts inside the table; the name must lie inside the file. It may run past the table end:
+        // Windows .FOT font resources declare an ne_cbnrestab shorter than their description entry.
+        if (!checkOffsetSize(nOffset, 1 + (qint64)nLength)) {
+            break;
+        }
+
+        NE_NAME_RECORD record = {};
+        record.nOffset = nOffset;
+        record.nLength = nLength;
+        record.sName = neBytesToName(read_array(nOffset + 1, nLength));
+        record.nOrdinal = read_uint16(nOffset + 1 + nLength);
+
+        listResult.append(record);
+
+        nOffset += 1 + (qint64)nLength + 2;
+    }
+
+    return listResult;
+}
+
+QList<XNE::NE_NAME_RECORD> XNE::getResidentNames(PDSTRUCT *pPdStruct)
+{
+    QList<NE_NAME_RECORD> listResult;
+
+    if (!isImageOS2HeaderComplete()) {
+        return listResult;
+    }
+
+    qint64 nHeaderOffset = getImageOS2HeaderOffset();
+    quint16 nResTab = getImageOS2Header_restab();
+    quint16 nModTab = getImageOS2Header_modtab();
+    qint64 nOffset = nHeaderOffset + nResTab;
+    // The module reference table follows the resident name table; otherwise the table ends with a zero length byte
+    qint64 nSize = (nModTab > nResTab) ? (qint64)(nModTab - nResTab) : (getSize() - nOffset);
+
+    listResult = _getNameTable(nOffset, nSize, pPdStruct);
+
+    return listResult;
+}
+
+QList<XNE::NE_NAME_RECORD> XNE::getNonResidentNames(PDSTRUCT *pPdStruct)
+{
+    QList<NE_NAME_RECORD> listResult;
+
+    if (!isImageOS2HeaderComplete()) {
+        return listResult;
+    }
+
+    qint64 nOffset = getImageOS2Header_nrestab();  // file offset
+    quint16 nSize = getImageOS2Header_cbnrestab();
+
+    if ((nOffset > 0) && (nSize > 0)) {
+        listResult = _getNameTable(nOffset, nSize, pPdStruct);
+    }
+
+    return listResult;
+}
+
+QList<XNE::NE_MODULE_REFERENCE_RECORD> XNE::getModuleReferences(PDSTRUCT *pPdStruct)
+{
+    QList<NE_MODULE_REFERENCE_RECORD> listResult;
+
+    if (!isImageOS2HeaderComplete()) {
+        return listResult;
+    }
+
+    quint16 nCount = getImageOS2Header_cmod();
+    qint64 nTableOffset = getModuleReferenceTableOffset();
+    qint64 nNamesOffset = getImportedNamesTableOffset();
+
+    if (nCount == 0) {
+        return listResult;
+    }
+
+    // Cap by what the file can hold
+    qint64 nAvailable = (getSize() - nTableOffset) / 2;
+
+    if (nAvailable < (qint64)nCount) {
+        nCount = (quint16)qMax<qint64>(nAvailable, 0);
+    }
+
+    for (quint16 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        NE_MODULE_REFERENCE_RECORD record = {};
+        record.nOffset = nTableOffset + (qint64)i * 2;
+        record.nIndex = i + 1;
+        record.nNameOffset = read_uint16(record.nOffset);
+        record.sName = readNePascalName(this, nNamesOffset + record.nNameOffset);
+
+        listResult.append(record);
+    }
+
+    return listResult;
+}
+
+XNE_DEF::NE_RELOCATION XNE::_read_NE_RELOCATION(qint64 nOffset)
+{
+    XNE_DEF::NE_RELOCATION result = {};
+
+    result.nSourceType = read_uint8(nOffset + offsetof(XNE_DEF::NE_RELOCATION, nSourceType));
+    result.nFlags = read_uint8(nOffset + offsetof(XNE_DEF::NE_RELOCATION, nFlags));
+    result.nSourceOffset = read_uint16(nOffset + offsetof(XNE_DEF::NE_RELOCATION, nSourceOffset));
+    result.nTarget1 = read_uint16(nOffset + offsetof(XNE_DEF::NE_RELOCATION, nTarget1));
+    result.nTarget2 = read_uint16(nOffset + offsetof(XNE_DEF::NE_RELOCATION, nTarget2));
+
+    return result;
+}
+
+bool XNE::_getSegment(qint32 nSegment, XNE_DEF::NE_SEGMENT *pSegment)
+{
+    // One entry of the segment table without reading the whole table (the per-segment getters stay O(1))
+    qint64 nOffset = getSegmentTableOffset();
+
+    if ((nSegment < 1) || !pSegment || !_isOffsetValid(nOffset)) {
+        return false;
+    }
+
+    qint64 nNumberOfSegmentsMax = (getSize() - nOffset) / sizeof(XNE_DEF::NE_SEGMENT);
+    qint64 nNumberOfSegments = qMin<qint64>(getImageOS2Header_cseg(), nNumberOfSegmentsMax);
+
+    if (nSegment > nNumberOfSegments) {
+        return false;
+    }
+
+    *pSegment = _read_NE_SEGMENT(nOffset + (qint64)(nSegment - 1) * sizeof(XNE_DEF::NE_SEGMENT));
+
+    return true;
+}
+
+QString XNE::_getModuleName(quint16 nIndex, qint64 nCount, qint64 nTableOffset, qint64 nNamesOffset)
+{
+    if (nTableOffset == -1) {
+        nTableOffset = getModuleReferenceTableOffset();
+    }
+
+    if (nNamesOffset == -1) {
+        nNamesOffset = getImportedNamesTableOffset();
+    }
+
+    if (nCount == -1) {
+        nCount = 0;
+
+        if (isImageOS2HeaderComplete()) {
+            nCount = qMin<qint64>(getImageOS2Header_cmod(), (getSize() - nTableOffset) / 2);
+        }
+    }
+
+    if ((nIndex == 0) || ((qint64)nIndex > nCount)) {
+        return QString();
+    }
+
+    quint16 nNameOffset = read_uint16(nTableOffset + (qint64)(nIndex - 1) * 2);
+
+    return readNePascalName(this, nNamesOffset + nNameOffset);
+}
+
+QList<XNE::NE_RELOCATION_RECORD> XNE::getSegmentRelocations(qint32 nSegment, PDSTRUCT *pPdStruct)
+{
+    QList<NE_RELOCATION_RECORD> listResult;
+
+    XNE_DEF::NE_SEGMENT segment = {};
+
+    if (!_getSegment(nSegment, &segment)) {
+        return listResult;
+    }
+
+    if ((segment.dwFlags & XNE_DEF::S_NSRELOC) == 0) {
+        return listResult;
+    }
+
+    qint64 nSegmentOffset = getSegmentFileOffset(segment);
+
+    if (nSegmentOffset == -1) {
+        return listResult;
+    }
+
+    // The relocation count and the 8-byte records follow the segment data
+    qint64 nRelocationsOffset = nSegmentOffset + getSegmentFileSize(segment);
+
+    if (!checkOffsetSize(nRelocationsOffset, 2)) {
+        return listResult;
+    }
+
+    qint64 nCount = read_uint16(nRelocationsOffset);
+    qint64 nAvailable = (getSize() - (nRelocationsOffset + 2)) / 8;
+
+    nCount = qMin(nCount, qMax<qint64>(nAvailable, 0));
+
+    qint64 nNamesOffset = getImportedNamesTableOffset();
+    qint64 nModuleTableOffset = getModuleReferenceTableOffset();
+    qint64 nModuleCount = 0;
+
+    if (isImageOS2HeaderComplete()) {
+        nModuleCount = qMin<qint64>(getImageOS2Header_cmod(), (getSize() - nModuleTableOffset) / 2);
+    }
+
+    for (qint64 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        NE_RELOCATION_RECORD record = {};
+        record.nOffset = nRelocationsOffset + 2 + i * 8;
+        record.nSegment = (quint16)nSegment;
+        record.relocation = _read_NE_RELOCATION(record.nOffset);
+        record.nTargetType = record.relocation.nFlags & XNE_DEF::S_NRRTYP;
+        record.bIsAdditive = (record.relocation.nFlags & XNE_DEF::S_NRADD) != 0;
+
+        if ((record.nTargetType == XNE_DEF::S_NRRORD) || (record.nTargetType == XNE_DEF::S_NRRNAM)) {
+            record.sModule = _getModuleName(record.relocation.nTarget1, nModuleCount, nModuleTableOffset, nNamesOffset);
+
+            if (record.nTargetType == XNE_DEF::S_NRRNAM) {
+                record.sFunction = readNePascalName(this, nNamesOffset + record.relocation.nTarget2);
+            }
+        }
+
+        listResult.append(record);
+    }
+
+    return listResult;
+}
+
+QList<XNE::NE_RELOCATION_RECORD> XNE::getRelocations(PDSTRUCT *pPdStruct)
+{
+    QList<NE_RELOCATION_RECORD> listResult;
+
+    qint32 nNumberOfSegments = getSegmentList().count();
+    // Relocation blocks of different segments never share bytes in a valid file: far more records than the file has
+    // 8-byte slots means overlapping blocks (damaged or hostile file). The same cap as getImportStructs().
+    qint64 nMaxRecords = getSize() / 8 + 0x10000;
+
+    for (qint32 i = 1; (i <= nNumberOfSegments) && isPdStructNotCanceled(pPdStruct); i++) {
+        listResult.append(getSegmentRelocations(i, pPdStruct));
+
+        if (listResult.count() >= nMaxRecords) {
+            while (listResult.count() > nMaxRecords) {
+                listResult.removeLast();
+            }
+
+            break;
+        }
+    }
+
+    return listResult;
+}
+
+QList<XNE::NE_ENTRY_BUNDLE_RECORD> XNE::getEntryBundles(PDSTRUCT *pPdStruct)
+{
+    QList<NE_ENTRY_BUNDLE_RECORD> listResult;
+
+    if (!isImageOS2HeaderComplete()) {
+        return listResult;
+    }
+
+    qint64 nOffset = getEntryTableOffset();
+    qint64 nSize = getEntryTableSize();
+
+    if (!_isOffsetValid(nOffset) || (nSize <= 0)) {
+        return listResult;
+    }
+
+    qint64 nEnd = qMin(nOffset + nSize, getSize());
+    quint32 nOrdinal = 1;
+    qint32 nGuard = 0;
+
+    while (((nEnd - nOffset) >= 2) && (nGuard++ < 0x10000) && isPdStructNotCanceled(pPdStruct)) {
+        quint8 nCount = read_uint8(nOffset);
+        quint8 nIndicator = read_uint8(nOffset + 1);
+
+        if (nCount == 0) {
+            break;
+        }
+
+        NE_ENTRY_BUNDLE_RECORD record = {};
+        record.nOffset = nOffset;
+        record.nCount = nCount;
+        record.nIndicator = nIndicator;
+        record.nFirstOrdinal = (quint16)nOrdinal;
+
+        qint64 nEntrySize = 0;
+
+        if (nIndicator == XNE_DEF::S_ENTRY_BUNDLE_UNUSED) {
+            record.kind = NE_BUNDLE_KIND_UNUSED;
+        } else if (nIndicator == XNE_DEF::S_ENTRY_BUNDLE_MOVABLE) {
+            record.kind = NE_BUNDLE_KIND_MOVABLE;
+            nEntrySize = 6;
+        } else if (nIndicator == XNE_DEF::S_ENTRY_BUNDLE_CONSTANT) {
+            record.kind = NE_BUNDLE_KIND_CONSTANT;
+            nEntrySize = 3;
+        } else {
+            record.kind = NE_BUNDLE_KIND_FIXED;
+            nEntrySize = 3;
+        }
+
+        // A truncated bundle ends the table
+        if ((nEnd - (nOffset + 2)) < (nEntrySize * nCount)) {
+            break;
+        }
+
+        listResult.append(record);
+
+        nOffset += 2 + nEntrySize * nCount;
+        nOrdinal += nCount;
+
+        if (nOrdinal > 0xFFFF) {
+            break;
+        }
+    }
+
+    return listResult;
+}
+
+QList<XNE::NE_ENTRY_RECORD> XNE::getEntries(PDSTRUCT *pPdStruct)
+{
+    QList<NE_ENTRY_RECORD> listResult;
+
+    QList<NE_ENTRY_BUNDLE_RECORD> listBundles = getEntryBundles(pPdStruct);
+
+    for (qint32 i = 0; (i < listBundles.count()) && isPdStructNotCanceled(pPdStruct); i++) {
+        const NE_ENTRY_BUNDLE_RECORD &bundle = listBundles.at(i);
+
+        if (bundle.kind == NE_BUNDLE_KIND_UNUSED) {
+            continue;  // ordinals are skipped, no entries
+        }
+
+        qint64 nEntrySize = (bundle.kind == NE_BUNDLE_KIND_MOVABLE) ? 6 : 3;
+
+        for (qint32 j = 0; j < bundle.nCount; j++) {
+            qint64 nOffset = bundle.nOffset + 2 + nEntrySize * j;
+
+            NE_ENTRY_RECORD record = {};
+            record.nOffset = nOffset;
+            record.nOrdinal = (quint16)(bundle.nFirstOrdinal + j);
+            record.kind = bundle.kind;
+            record.nFlags = read_uint8(nOffset);
+
+            if (bundle.kind == NE_BUNDLE_KIND_MOVABLE) {
+                record.nInt3F = read_uint16(nOffset + 1);
+                record.nSegment = read_uint8(nOffset + 3);
+                record.nValue = read_uint16(nOffset + 4);
+            } else if (bundle.kind == NE_BUNDLE_KIND_CONSTANT) {
+                record.nSegment = 0;
+                record.nValue = read_uint16(nOffset + 1);
+            } else {
+                record.nSegment = bundle.nIndicator;
+                record.nValue = read_uint16(nOffset + 1);
+            }
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QString XNE::bundleKindToString(NE_BUNDLE_KIND kind)
+{
+    QString sResult = "Unknown";
+
+    switch (kind) {
+        case NE_BUNDLE_KIND_UNUSED: sResult = "Unused"; break;
+        case NE_BUNDLE_KIND_FIXED: sResult = "Fixed"; break;
+        case NE_BUNDLE_KIND_MOVABLE: sResult = "Movable"; break;
+        case NE_BUNDLE_KIND_CONSTANT: sResult = "Constant"; break;
+    }
+
+    return sResult;
+}
+
+bool XNE::isOS2ResourceTable()
+{
+    if (!isImageOS2HeaderComplete()) {
+        return false;
+    }
+
+    // OS/2 NE: ne_cres (typeID, nameID) pairs at ne_rsrctab; the payloads are the last ne_cres segments.
+    // Windows NE uses the shift-aligned TYPEINFO/NAMEINFO table and may put any value into ne_cres.
+    if (getImageOS2Header_exetyp() != 1) {
+        return false;
+    }
+
+    quint16 nCount = getImageOS2Header_cres();
+    quint16 nSegments = getImageOS2Header_cseg();
+
+    if ((nCount == 0) || (nCount > nSegments)) {
+        return false;
+    }
+
+    return checkOffsetSize(getResourceTableOffset(), (qint64)nCount * 4);
+}
+
+QList<XNE::NE_OS2_RESOURCE_RECORD> XNE::getOS2Resources(PDSTRUCT *pPdStruct)
+{
+    QList<NE_OS2_RESOURCE_RECORD> listResult;
+
+    if (!isOS2ResourceTable()) {
+        return listResult;
+    }
+
+    quint16 nCount = getImageOS2Header_cres();
+    qint64 nTableOffset = getResourceTableOffset();
+    QList<XNE_DEF::NE_SEGMENT> listSegments = getSegmentList();
+    qint32 nFirstSegment = (qint32)getImageOS2Header_cseg() - nCount + 1;  // 1-based
+    quint16 nShift = getSegmentShift();                                    // the same offsets as getSegmentFileOffset()
+
+    for (quint16 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        NE_OS2_RESOURCE_RECORD record = {};
+        record.nOffset = nTableOffset + (qint64)i * 4;
+        record.nTypeID = read_uint16(record.nOffset);
+        record.nNameID = read_uint16(record.nOffset + 2);
+        record.nSegment = (quint16)(nFirstSegment + i);
+        record.nFileOffset = -1;
+
+        if (record.nSegment <= listSegments.count()) {
+            const XNE_DEF::NE_SEGMENT &segment = listSegments.at(record.nSegment - 1);
+            record.nSegmentFlags = segment.dwFlags;
+            record.nFileOffset = ((segment.dwFileOffset != 0) && (nShift <= 47)) ? (((qint64)segment.dwFileOffset) << nShift) : -1;
+            record.nFileSize = getSegmentFileSize(segment);
+        }
+
+        listResult.append(record);
+    }
+
+    return listResult;
+}
+
+QByteArray XNE::getSegmentData(qint32 nSegment, bool bExpandIterated, bool *pbIsExpanded)
+{
+    QByteArray baResult;
+
+    if (pbIsExpanded) {
+        *pbIsExpanded = false;
+    }
+
+    XNE_DEF::NE_SEGMENT segment = {};
+
+    if (!_getSegment(nSegment, &segment)) {
+        return baResult;
+    }
+
+    qint64 nOffset = getSegmentFileOffset(segment);
+    qint64 nSize = getSegmentFileSize(segment);
+
+    if ((nOffset == -1) || (nSize <= 0) || !_isOffsetValid(nOffset)) {
+        return baResult;
+    }
+
+    nSize = qMin(nSize, getSize() - nOffset);
+    baResult = read_array(nOffset, nSize);
+
+    if (bExpandIterated && (segment.dwFlags & XNE_DEF::S_NSITER)) {
+        QByteArray baExpanded;
+
+        if (expandIteratedData(baResult, &baExpanded, 0x10000)) {
+            baResult = baExpanded;
+
+            if (pbIsExpanded) {
+                *pbIsExpanded = true;
+            }
+        }
+    }
+
+    return baResult;
+}
+
+bool XNE::expandIteratedData(const QByteArray &baSource, QByteArray *pbaResult, qint64 nMaxSize)
+{
+    // Records: WORD number of iterations, WORD number of bytes, data bytes; repeated to the end of the source.
+    // Returns true only when the records consume the source exactly and the result fits into nMaxSize.
+    if (!pbaResult) {
+        return false;
+    }
+
+    pbaResult->clear();
+
+    const char *pData = baSource.constData();
+    qint64 nSize = baSource.size();
+    qint64 nPos = 0;
+
+    while ((nSize - nPos) >= 4) {
+        quint16 nIterations = (quint8)pData[nPos] | ((quint16)(quint8)pData[nPos + 1] << 8);
+        quint16 nLength = (quint8)pData[nPos + 2] | ((quint16)(quint8)pData[nPos + 3] << 8);
+        nPos += 4;
+
+        if ((nSize - nPos) < nLength) {
+            return false;
+        }
+
+        if ((qint64)nIterations * nLength > (nMaxSize - pbaResult->size())) {
+            return false;
+        }
+
+        for (quint16 i = 0; i < nIterations; i++) {
+            pbaResult->append(pData + nPos, nLength);
+        }
+
+        nPos += nLength;
+    }
+
+    return (nPos == nSize);
 }
 
 XBinary::_MEMORY_MAP XNE::getMemoryMap(MAPMODE mapMode, PDSTRUCT *pPdStruct)

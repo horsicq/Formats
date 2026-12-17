@@ -70,6 +70,48 @@ struct NE_SEGMENT {
     quint16 dwFlags;
     quint16 dwMinAllocSize;  // 0 -> 64K
 };
+
+// Segment table flags (NE_SEGMENT::dwFlags)
+const quint16 S_NSDATA = 0x0001;   // data segment (else code)
+const quint16 S_NSITER = 0x0008;   // iterated segment data (OS/2)
+const quint16 S_NSMOVE = 0x0010;   // movable
+const quint16 S_NSRELOC = 0x0100;  // relocation records follow the segment data
+
+// Entry table bundle indicators
+const quint8 S_ENTRY_BUNDLE_UNUSED = 0x00;
+const quint8 S_ENTRY_BUNDLE_CONSTANT = 0xFE;
+const quint8 S_ENTRY_BUNDLE_MOVABLE = 0xFF;
+
+// Relocation record: source (address) types
+const quint8 S_NRSTYP = 0x0F;
+const quint8 S_NRSBYTE = 0x00;
+const quint8 S_NRSSEG = 0x02;
+const quint8 S_NRSPTR = 0x03;
+const quint8 S_NRSOFF = 0x05;
+const quint8 S_NRSPTR48 = 0x0B;
+const quint8 S_NRSOFF32 = 0x0D;
+
+// Relocation record: target types and flags
+const quint8 S_NRRTYP = 0x03;
+const quint8 S_NRRINT = 0x00;  // internal reference
+const quint8 S_NRRORD = 0x01;  // import by ordinal
+const quint8 S_NRRNAM = 0x02;  // import by name
+const quint8 S_NRROSF = 0x03;  // operating system fixup
+const quint8 S_NRADD = 0x04;   // additive
+
+struct NE_RELOCATION {
+    quint8 nSourceType;     // address type (S_NRS*)
+    quint8 nFlags;          // target type (S_NRR*) | S_NRADD
+    quint16 nSourceOffset;  // offset of the (first) fixup location in the segment
+    quint16 nTarget1;       // segment number / module index / OS fixup type
+    quint16 nTarget2;       // offset / ordinal / imported-name offset
+};
+
+// OS/2 resource table entry (ne_cres entries at ne_rsrctab)
+struct NE_OS2_RESOURCE {
+    quint16 nTypeID;
+    quint16 nNameID;
+};
 }  // namespace XNE_DEF
 
 #endif  // XNE_DEF_H

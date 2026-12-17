@@ -1213,7 +1213,7 @@ QList<XLE_DEF::o32_obj> XLE::getObjects()
     quint32 nNumberOfObjects = getImageVxdHeader_objcnt();
 
     if (nMaxObjectsBySize > 0) {
-        nNumberOfObjects = qMin(nNumberOfObjects, (quint32)100);
+        nNumberOfObjects = qMin(nNumberOfObjects, (quint32)0x4000);
         nNumberOfObjects = qMin<quint32>(nNumberOfObjects, (quint32)qMin<qint64>(nMaxObjectsBySize, (qint64)INT32_MAX));
     } else {
         nNumberOfObjects = 0;
@@ -1306,6 +1306,782 @@ QList<XLE_DEF::o32_map> XLE::getMapsLX()
     return listResult;
 }
 
+bool XLE::isImageVxdHeaderComplete()
+{
+    qint64 nOffset = getImageVxdHeaderOffset();
+
+    return (nOffset != -1) && checkOffsetSize(nOffset, (qint64)sizeof(XLE_DEF::IMAGE_VXD_HEADER));
+}
+
+quint32 XLE::getImageLXStackSize()
+{
+    quint32 nResult = 0;
+
+    qint64 nOffset = getImageVxdHeaderOffset();
+
+    if ((nOffset != -1) && isLX() && checkOffsetSize(nOffset + XLE_DEF::S_IMAGE_LX_STACKSIZE_OFFSET, 4)) {
+        nResult = read_uint32(nOffset + XLE_DEF::S_IMAGE_LX_STACKSIZE_OFFSET);
+    }
+
+    return nResult;
+}
+
+QList<XLE::LE_PAGE_RECORD> XLE::getPageLayout(PDSTRUCT *pPdStruct)
+{
+    QList<LE_PAGE_RECORD> listResult;
+
+    if (!isImageVxdHeaderComplete()) {
+        return listResult;
+    }
+
+    qint64 nHeaderOffset = getImageVxdHeaderOffset();
+    XLE_DEF::IMAGE_VXD_HEADER header = getImageVxdHeader();
+    bool bIsLE = isLE();
+    qint64 nTotal = getSize();
+    qint64 nEntrySize = bIsLE ? (qint64)sizeof(XLE_DEF::o16_map) : (qint64)sizeof(XLE_DEF::o32_map);
+    qint64 nMapOffset = nHeaderOffset + (qint64)header.e32_objmap;
+    qint64 nNumberOfMaps = header.e32_mpages;
+
+    if (!_isOffsetValid(nMapOffset)) {
+        nNumberOfMaps = 0;
+    } else {
+        nNumberOfMaps = qMin(nNumberOfMaps, (nTotal - nMapOffset) / nEntrySize);
+    }
+
+    qint64 nPageSize = header.e32_pagesize;
+    quint32 nPageShift = bIsLE ? 0 : (header.e32_lastpagesize & 31);  // LX: e32_pageshift
+    qint64 nDataPage = header.e32_datapage;
+
+    QList<XLE_DEF::o32_obj> listObjects = getObjects();
+    qint32 nGuard = 0;
+    // The objects of a valid file use disjoint ranges of the page map, so there are never more page records than
+    // map entries in the file; overlapping ranges (damaged object table) would multiply them
+    qint32 nMaxRecords = (qint32)qMin<qint64>(nNumberOfMaps, 0x100000);
+
+    for (qint32 i = 0; (i < listObjects.count()) && isPdStructNotCanceled(pPdStruct); i++) {
+        const XLE_DEF::o32_obj &object = listObjects.at(i);
+
+        if (object.o32_pagemap == 0) {
+            continue;
+        }
+
+        for (quint32 j = 0; (j < object.o32_mapsize) && (nGuard < nMaxRecords); j++) {
+            qint64 nMapIndex = (qint64)object.o32_pagemap + j;  // 1-based
+
+            if (nMapIndex > nNumberOfMaps) {
+                break;
+            }
+
+            nGuard++;
+
+            LE_PAGE_RECORD record = {};
+            record.nObject = i + 1;
+            record.nObjectPage = j;
+            record.nMapIndex = (quint32)nMapIndex;
+            record.nMapOffset = nMapOffset + (nMapIndex - 1) * nEntrySize;
+            record.nAddress = (XADDR)object.o32_base + (XADDR)j * (XADDR)nPageSize;
+            record.nFileOffset = -1;
+
+            qint64 nLogicalSize = (qint64)object.o32_size - (qint64)j * nPageSize;
+            record.nLogicalSize = qBound((qint64)0, nLogicalSize, nPageSize);
+
+            qint64 nFileOffset = -1;
+            qint64 nFileSize = 0;
+
+            if (bIsLE) {
+                XLE_DEF::o16_map map = _read_o16_map(record.nMapOffset);
+                quint32 nPageNumber = map.o16_pagenum[2] + ((quint32)map.o16_pagenum[1] << 8) + ((quint32)map.o16_pagenum[0] << 16);
+                record.nRawOffset = nPageNumber;
+                record.nRawSize = 0;
+                record.nRawFlags = map.o16_pageflags;
+                record.pageType = (map.o16_pageflags <= XLE_DEF::S_PAGE_RANGE) ? (LE_PAGE_TYPE)map.o16_pageflags : LE_PAGE_TYPE_UNKNOWN;
+
+                if (((record.pageType == LE_PAGE_TYPE_LEGAL) || (record.pageType == LE_PAGE_TYPE_ITERATED)) && (nPageNumber != 0) && (nPageSize > 0)) {
+                    nFileOffset = nDataPage + (qint64)(nPageNumber - 1) * nPageSize;
+                    nFileSize = (nPageNumber == header.e32_mpages) ? (qint64)header.e32_lastpagesize : nPageSize;
+                }
+            } else {
+                XLE_DEF::o32_map map = _read_o32_map(record.nMapOffset);
+                record.nRawOffset = map.o32_pagedataoffset;
+                record.nRawSize = map.o32_pagesize;
+                record.nRawFlags = map.o32_pageflags;
+                record.pageType = (map.o32_pageflags <= XLE_DEF::S_PAGE_ITERDATA2) ? (LE_PAGE_TYPE)map.o32_pageflags : LE_PAGE_TYPE_UNKNOWN;
+
+                if (((record.pageType == LE_PAGE_TYPE_LEGAL) || (record.pageType == LE_PAGE_TYPE_ITERATED) || (record.pageType == LE_PAGE_TYPE_COMPRESSED)) &&
+                    (map.o32_pagesize != 0)) {
+                    nFileOffset = nDataPage + (qint64)(((quint64)map.o32_pagedataoffset) << nPageShift);
+                    nFileSize = map.o32_pagesize;
+                }
+            }
+
+            if (nFileOffset != -1) {
+                record.nFileOffset = nFileOffset;
+
+                if ((nFileOffset >= 0) && (nFileOffset < nTotal)) {
+                    record.nFileSize = qMin(nFileSize, nTotal - nFileOffset);
+                }
+
+                record.bIsFileBacked = (record.nFileSize > 0);
+            }
+
+            listResult.append(record);
+        }
+    }
+
+    return listResult;
+}
+
+QString XLE::pageTypeToString(LE_PAGE_TYPE pageType)
+{
+    QString sResult = "Unknown";
+
+    switch (pageType) {
+        case LE_PAGE_TYPE_LEGAL: sResult = "Legal"; break;
+        case LE_PAGE_TYPE_ITERATED: sResult = "Iterated"; break;
+        case LE_PAGE_TYPE_INVALID: sResult = "Invalid"; break;
+        case LE_PAGE_TYPE_ZEROFILLED: sResult = "Zero-filled"; break;
+        case LE_PAGE_TYPE_RANGE: sResult = "Range"; break;
+        case LE_PAGE_TYPE_COMPRESSED: sResult = "Compressed"; break;
+        case LE_PAGE_TYPE_UNKNOWN: sResult = "Unknown"; break;
+    }
+
+    return sResult;
+}
+
+qint64 XLE::objectOffsetToFileOffset(QList<LE_PAGE_RECORD> *pListPages, quint32 nObject, quint32 nOffset)
+{
+    // By object number, not by address: OS/2 resource objects all have o32_base 0
+    qint64 nResult = -1;
+
+    if (!pListPages) {
+        return nResult;
+    }
+
+    qint64 nPageSize = getImageVxdHeader_pagesize();
+
+    if (nPageSize <= 0) {
+        return nResult;
+    }
+
+    quint32 nObjectPage = (quint32)(nOffset / nPageSize);
+    qint64 nDelta = nOffset % nPageSize;
+
+    for (qint32 i = 0; i < pListPages->count(); i++) {
+        const LE_PAGE_RECORD &record = pListPages->at(i);
+
+        if ((record.nObject == nObject) && (record.nObjectPage == nObjectPage)) {
+            if ((record.pageType == LE_PAGE_TYPE_LEGAL) && record.bIsFileBacked && (nDelta < record.nFileSize)) {
+                nResult = record.nFileOffset + nDelta;
+            }
+
+            break;
+        }
+    }
+
+    return nResult;
+}
+
+QList<XLE::LE_MODULE_DIRECTIVE_RECORD> XLE::getModuleDirectives(PDSTRUCT *pPdStruct)
+{
+    QList<LE_MODULE_DIRECTIVE_RECORD> listResult;
+
+    if (!isImageVxdHeaderComplete()) {
+        return listResult;
+    }
+
+    qint64 nHeaderOffset = getImageVxdHeaderOffset();
+    quint32 nDirTab = getImageVxdHeader_dirtab();
+    qint64 nCount = qMin<qint64>(getImageVxdHeader_dircnt(), 0x10000);
+
+    if ((nDirTab == 0) || (nCount == 0)) {
+        return listResult;
+    }
+
+    qint64 nOffset = nHeaderOffset + (qint64)nDirTab;
+
+    if (!_isOffsetValid(nOffset)) {
+        return listResult;
+    }
+
+    nCount = qMin(nCount, (getSize() - nOffset) / (qint64)sizeof(XLE_DEF::e32_dir));
+
+    for (qint64 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        LE_MODULE_DIRECTIVE_RECORD record = {};
+        record.nOffset = nOffset + i * (qint64)sizeof(XLE_DEF::e32_dir);
+        record.directive.dir_number = read_uint16(record.nOffset + offsetof(XLE_DEF::e32_dir, dir_number));
+        record.directive.dir_length = read_uint16(record.nOffset + offsetof(XLE_DEF::e32_dir, dir_length));
+        record.directive.dir_offset = read_uint32(record.nOffset + offsetof(XLE_DEF::e32_dir, dir_offset));
+        record.bIsResident = (record.directive.dir_number & XLE_DEF::S_DIRECTIVE_RESIDENT) != 0;
+
+        listResult.append(record);
+    }
+
+    return listResult;
+}
+
+QList<XLE::LE_FIXUP_PAGE_RECORD> XLE::getFixupPageTable(PDSTRUCT *pPdStruct)
+{
+    QList<LE_FIXUP_PAGE_RECORD> listResult;
+
+    if (!isImageVxdHeaderComplete()) {
+        return listResult;
+    }
+
+    qint64 nHeaderOffset = getImageVxdHeaderOffset();
+    quint32 nFPageTab = getImageVxdHeader_fpagetab();
+    quint32 nFRecTab = getImageVxdHeader_frectab();
+
+    if (nFPageTab == 0) {
+        return listResult;
+    }
+
+    qint64 nOffset = nHeaderOffset + (qint64)nFPageTab;
+
+    if (!_isOffsetValid(nOffset)) {
+        return listResult;
+    }
+
+    // One entry per page plus the end entry
+    qint64 nCount = (qint64)getImageVxdHeader_mpages() + 1;
+    nCount = qMin(nCount, (getSize() - nOffset) / 4);
+    nCount = qMin(nCount, (qint64)0x100000);
+
+    QList<quint32> listValues;
+
+    for (qint64 i = 0; (i < nCount) && isPdStructNotCanceled(pPdStruct); i++) {
+        listValues.append(read_uint32(nOffset + i * 4));
+    }
+
+    qint64 nRecordTableOffset = nHeaderOffset + (qint64)nFRecTab;
+
+    for (qint32 i = 0; i < listValues.count(); i++) {
+        LE_FIXUP_PAGE_RECORD record = {};
+        record.nOffset = nOffset + (qint64)i * 4;
+        record.nPage = i + 1;
+        record.nValue = listValues.at(i);
+        record.nRecordsOffset = nRecordTableOffset + (qint64)record.nValue;
+
+        if ((i + 1) < listValues.count()) {
+            quint32 nNext = listValues.at(i + 1);
+
+            if (nNext > record.nValue) {
+                record.nRecordsSize = (qint64)(nNext - record.nValue);
+            }
+        }
+
+        listResult.append(record);
+    }
+
+    return listResult;
+}
+
+QList<XLE::LE_FIXUP_RECORD> XLE::_getFixupRecords(const LE_FIXUP_PAGE_RECORD &fixupPage, PDSTRUCT *pPdStruct)
+{
+    QList<LE_FIXUP_RECORD> listResult;
+
+    qint64 nTotal = getSize();
+    qint64 nOffset = fixupPage.nRecordsOffset;
+
+    if ((fixupPage.nRecordsSize <= 0) || (nOffset < 0) || (nOffset >= nTotal)) {
+        return listResult;
+    }
+
+    qint64 nEnd = nOffset + qMin(fixupPage.nRecordsSize, nTotal - nOffset);
+    QByteArray baData = read_array(nOffset, nEnd - nOffset);
+    const quint8 *pData = (const quint8 *)baData.constData();
+    qint64 nSize = baData.size();
+    qint64 nPos = 0;
+    qint32 nGuard = 0;
+
+    while ((nPos < nSize) && (nGuard++ < 0x100000) && isPdStructNotCanceled(pPdStruct)) {
+        qint64 p = nPos;
+
+        if ((nSize - p) < 2) {
+            break;
+        }
+
+        LE_FIXUP_RECORD record = {};
+        record.nOffset = nOffset + nPos;
+        record.nPage = fixupPage.nPage;
+        record.nSource = pData[p];
+        record.nFlags = pData[p + 1];
+        record.nSourceType = record.nSource & XLE_DEF::S_NRSTYP;
+        record.nTargetType = record.nFlags & XLE_DEF::S_NRRTYP;
+        p += 2;
+
+        bool bList = (record.nSource & XLE_DEF::S_NRCHAIN) != 0;
+        quint8 nSourceCount = 1;
+
+        if (bList) {
+            if ((nSize - p) < 1) {
+                break;
+            }
+
+            nSourceCount = pData[p];
+            p += 1;
+        } else {
+            if ((nSize - p) < 2) {
+                break;
+            }
+
+            record.nSourceOffset = (qint16)(pData[p] | (pData[p + 1] << 8));
+            p += 2;
+        }
+
+        qint64 nObjModSize = (record.nFlags & XLE_DEF::S_NR16OBJMOD) ? 2 : 1;
+        qint64 nTargetSize = 0;
+
+        if (record.nTargetType == XLE_DEF::S_NRRINT) {
+            if (record.nSourceType != XLE_DEF::S_NRSSEG) {
+                nTargetSize = (record.nFlags & XLE_DEF::S_NR32BITOFF) ? 4 : 2;
+            }
+        } else if (record.nTargetType == XLE_DEF::S_NRRORD) {
+            if (record.nFlags & XLE_DEF::S_NR8BITORD) {
+                nTargetSize = 1;
+            } else {
+                nTargetSize = (record.nFlags & XLE_DEF::S_NR32BITOFF) ? 4 : 2;
+            }
+        } else if (record.nTargetType == XLE_DEF::S_NRRNAM) {
+            nTargetSize = (record.nFlags & XLE_DEF::S_NR32BITOFF) ? 4 : 2;
+        }
+
+        qint64 nAdditiveSize = 0;
+
+        if (record.nFlags & XLE_DEF::S_NRADD) {
+            nAdditiveSize = (record.nFlags & XLE_DEF::S_NR32BITADD) ? 4 : 2;
+        }
+
+        qint64 nListSize = bList ? ((qint64)nSourceCount * 2) : 0;
+
+        if ((nSize - p) < (nObjModSize + nTargetSize + nAdditiveSize + nListSize)) {
+            break;
+        }
+
+        record.nObjectOrModule = (nObjModSize == 2) ? (quint16)(pData[p] | (pData[p + 1] << 8)) : pData[p];
+        p += nObjModSize;
+
+        if (nTargetSize == 1) {
+            record.nTarget = pData[p];
+        } else if (nTargetSize == 2) {
+            record.nTarget = (quint32)(pData[p] | (pData[p + 1] << 8));
+        } else if (nTargetSize == 4) {
+            record.nTarget = (quint32)pData[p] | ((quint32)pData[p + 1] << 8) | ((quint32)pData[p + 2] << 16) | ((quint32)pData[p + 3] << 24);
+        }
+
+        p += nTargetSize;
+
+        if (nAdditiveSize == 2) {
+            record.nAdditive = (quint32)(pData[p] | (pData[p + 1] << 8));
+        } else if (nAdditiveSize == 4) {
+            record.nAdditive = (quint32)pData[p] | ((quint32)pData[p + 1] << 8) | ((quint32)pData[p + 2] << 16) | ((quint32)pData[p + 3] << 24);
+        }
+
+        p += nAdditiveSize;
+
+        if (bList) {
+            for (quint8 k = 0; k < nSourceCount; k++) {
+                record.listSourceOffsets.append((qint16)(pData[p] | (pData[p + 1] << 8)));
+                p += 2;
+            }
+
+            if (!record.listSourceOffsets.isEmpty()) {
+                record.nSourceOffset = record.listSourceOffsets.at(0);
+            }
+        } else {
+            record.listSourceOffsets.append(record.nSourceOffset);
+        }
+
+        record.nSize = p - nPos;
+        listResult.append(record);
+
+        nPos = p;
+    }
+
+    return listResult;
+}
+
+QList<XLE::LE_FIXUP_RECORD> XLE::getFixupRecords(PDSTRUCT *pPdStruct)
+{
+    QList<LE_FIXUP_RECORD> listResult;
+
+    QList<LE_FIXUP_PAGE_RECORD> listPages = getFixupPageTable(pPdStruct);
+    // A fixup record has at least 4 bytes and the records of different pages never share bytes in a valid file:
+    // more records than file size / 4 means overlapping page ranges (damaged file)
+    qint32 nMaxRecords = (qint32)qMin<qint64>(getSize() / 4, 0x400000);
+
+    for (qint32 i = 0; (i < listPages.count()) && isPdStructNotCanceled(pPdStruct); i++) {
+        listResult.append(_getFixupRecords(listPages.at(i), pPdStruct));
+
+        if (listResult.count() >= nMaxRecords) {
+            while (listResult.count() > nMaxRecords) {
+                listResult.removeLast();
+            }
+
+            break;
+        }
+    }
+
+    return listResult;
+}
+
+bool XLE::isImageVxdHeaderTailPresent()
+{
+    // Only Windows VxDs (LE, OS = Windows 386) carry these fields; in LX the area is e32_stacksize + reserved
+    qint64 nOffset = getImageVxdHeaderOffset();
+
+    return (nOffset != -1) && isLE() && (getImageVxdHeader_os() == 4) &&
+           checkOffsetSize(nOffset + XLE_DEF::S_IMAGE_VXD_HEADER_TAIL_OFFSET, (qint64)sizeof(XLE_DEF::IMAGE_VXD_HEADER_TAIL));
+}
+
+XLE_DEF::IMAGE_VXD_HEADER_TAIL XLE::getImageVxdHeaderTail()
+{
+    XLE_DEF::IMAGE_VXD_HEADER_TAIL result = {};
+
+    if (isImageVxdHeaderTailPresent()) {
+        qint64 nOffset = getImageVxdHeaderOffset() + XLE_DEF::S_IMAGE_VXD_HEADER_TAIL_OFFSET;
+
+        for (qint32 i = 0; i < 12; i++) {
+            result.e32_res3[i] = read_uint8(nOffset + offsetof(XLE_DEF::IMAGE_VXD_HEADER_TAIL, e32_res3) + i);
+        }
+
+        result.e32_winresoff = read_uint32(nOffset + offsetof(XLE_DEF::IMAGE_VXD_HEADER_TAIL, e32_winresoff));
+        result.e32_winreslen = read_uint32(nOffset + offsetof(XLE_DEF::IMAGE_VXD_HEADER_TAIL, e32_winreslen));
+        result.e32_devid = read_uint16(nOffset + offsetof(XLE_DEF::IMAGE_VXD_HEADER_TAIL, e32_devid));
+        result.e32_ddkver = read_uint16(nOffset + offsetof(XLE_DEF::IMAGE_VXD_HEADER_TAIL, e32_ddkver));
+    }
+
+    return result;
+}
+
+QList<XLE::LE_VXD_RESOURCE_RECORD> XLE::getVxdResources(PDSTRUCT *pPdStruct)
+{
+    QList<LE_VXD_RESOURCE_RECORD> listResult;
+
+    if (!isImageVxdHeaderTailPresent()) {
+        return listResult;
+    }
+
+    XLE_DEF::IMAGE_VXD_HEADER_TAIL tail = getImageVxdHeaderTail();
+    qint64 nTotal = getSize();
+    qint64 nOffset = tail.e32_winresoff;
+
+    if ((tail.e32_winreslen == 0) || !_isOffsetValid(nOffset)) {
+        return listResult;
+    }
+
+    qint64 nEnd = nOffset + qMin((qint64)tail.e32_winreslen, nTotal - nOffset);
+    QByteArray baData = read_array(nOffset, nEnd - nOffset);
+    const quint8 *pData = (const quint8 *)baData.constData();
+    qint64 nSize = baData.size();
+    qint64 nPos = 0;
+    qint32 nGuard = 0;
+
+    // 16-bit .RES style headers: type (0xFF + WORD id, or zero-terminated name), name (same), WORD flags, DWORD size, data
+    while ((nPos < nSize) && (nGuard++ < 0x1000) && isPdStructNotCanceled(pPdStruct)) {
+        LE_VXD_RESOURCE_RECORD record = {};
+        record.nOffset = nOffset + nPos;
+        qint64 p = nPos;
+        bool bValid = true;
+
+        for (qint32 k = 0; (k < 2) && bValid; k++) {
+            quint16 nID = 0;
+            QString sName;
+
+            if ((nSize - p) < 1) {
+                bValid = false;
+            } else if (pData[p] == 0xFF) {
+                if ((nSize - p) < 3) {
+                    bValid = false;
+                } else {
+                    nID = (quint16)(pData[p + 1] | (pData[p + 2] << 8));
+                    p += 3;
+                }
+            } else {
+                qint64 nStart = p;
+
+                while ((p < nSize) && (pData[p] != 0)) {
+                    p++;
+                }
+
+                if (p >= nSize) {
+                    bValid = false;
+                } else {
+                    sName = QString::fromLatin1((const char *)(pData + nStart), (qint32)(p - nStart));
+                    p++;
+                }
+            }
+
+            if (k == 0) {
+                record.nTypeID = nID;
+                record.sType = sName;
+            } else {
+                record.nNameID = nID;
+                record.sName = sName;
+            }
+        }
+
+        if (!bValid || ((nSize - p) < 6)) {
+            break;
+        }
+
+        record.nFlags = (quint16)(pData[p] | (pData[p + 1] << 8));
+        quint32 nDataSize = (quint32)pData[p + 2] | ((quint32)pData[p + 3] << 8) | ((quint32)pData[p + 4] << 16) | ((quint32)pData[p + 5] << 24);
+        p += 6;
+
+        if ((qint64)nDataSize > (nSize - p)) {
+            break;
+        }
+
+        record.nDataOffset = nOffset + p;
+        record.nDataSize = nDataSize;
+        listResult.append(record);
+
+        nPos = p + nDataSize;
+    }
+
+    return listResult;
+}
+
+QByteArray XLE::getPageData(const LE_PAGE_RECORD &pageRecord, bool bExpand, bool *pbIsValid)
+{
+    QByteArray baResult;
+    bool bValid = false;
+
+    QByteArray baRaw;
+
+    if (pageRecord.bIsFileBacked) {
+        baRaw = read_array(pageRecord.nFileOffset, pageRecord.nFileSize);
+    }
+
+    if (!bExpand) {
+        baResult = baRaw;
+        bValid = pageRecord.bIsFileBacked;
+    } else {
+        qint64 nPageSize = getImageVxdHeader_pagesize();
+
+        if ((nPageSize > 0) && (nPageSize <= 0x100000)) {
+            if (pageRecord.pageType == LE_PAGE_TYPE_LEGAL) {
+                baResult = baRaw.left((qint32)nPageSize);
+                bValid = true;
+            } else if (pageRecord.pageType == LE_PAGE_TYPE_ITERATED) {
+                bValid = expandExepack1(baRaw, &baResult, nPageSize);
+            } else if (pageRecord.pageType == LE_PAGE_TYPE_COMPRESSED) {
+                bValid = expandExepack2(baRaw, &baResult, nPageSize);
+            } else if (pageRecord.pageType == LE_PAGE_TYPE_ZEROFILLED) {
+                bValid = true;
+            }
+
+            if (bValid || (pageRecord.pageType == LE_PAGE_TYPE_ITERATED) || (pageRecord.pageType == LE_PAGE_TYPE_COMPRESSED)) {
+                if (baResult.size() > nPageSize) {
+                    baResult.resize((qint32)nPageSize);
+                }
+
+                if (baResult.size() < nPageSize) {
+                    baResult.append(QByteArray((qint32)(nPageSize - baResult.size()), 0));
+                }
+            }
+        }
+    }
+
+    if (pbIsValid) {
+        *pbIsValid = bValid;
+    }
+
+    return baResult;
+}
+
+QByteArray XLE::getObjectData(qint32 nObject, PDSTRUCT *pPdStruct)
+{
+    QByteArray baResult;
+
+    QList<XLE_DEF::o32_obj> listObjects = getObjects();
+
+    if ((nObject < 1) || (nObject > listObjects.count())) {
+        return baResult;
+    }
+
+    qint64 nPageSize = getImageVxdHeader_pagesize();
+
+    if ((nPageSize <= 0) || (nPageSize > 0x100000)) {
+        return baResult;
+    }
+
+    qint64 nObjectSize = qMin<qint64>(listObjects.at(nObject - 1).o32_size, 0x4000000);
+    QList<LE_PAGE_RECORD> listPages = getPageLayout(pPdStruct);
+
+    for (qint32 i = 0; (i < listPages.count()) && isPdStructNotCanceled(pPdStruct); i++) {
+        const LE_PAGE_RECORD &record = listPages.at(i);
+
+        if (record.nObject != (quint32)nObject) {
+            continue;
+        }
+
+        if (baResult.size() >= nObjectSize) {
+            break;
+        }
+
+        QByteArray baPage = getPageData(record, true);
+
+        if (baPage.size() < nPageSize) {
+            baPage.append(QByteArray((qint32)(nPageSize - baPage.size()), 0));
+        }
+
+        baResult.append(baPage);
+    }
+
+    if (baResult.size() > nObjectSize) {
+        baResult.resize((qint32)nObjectSize);
+    }
+
+    return baResult;
+}
+
+bool XLE::expandExepack1(const QByteArray &baSource, QByteArray *pbaResult, qint64 nMaxSize)
+{
+    // Iterated records: WORD number of iterations, WORD number of bytes, data; until the end of the page data
+    if (!pbaResult) {
+        return false;
+    }
+
+    pbaResult->clear();
+
+    const quint8 *pData = (const quint8 *)baSource.constData();
+    qint64 nSize = baSource.size();
+    qint64 nPos = 0;
+
+    while ((nSize - nPos) >= 4) {
+        quint16 nIterations = (quint16)(pData[nPos] | (pData[nPos + 1] << 8));
+        quint16 nLength = (quint16)(pData[nPos + 2] | (pData[nPos + 3] << 8));
+        nPos += 4;
+
+        if ((nSize - nPos) < nLength) {
+            return false;
+        }
+
+        if ((qint64)nIterations * nLength > (nMaxSize - pbaResult->size())) {
+            return false;
+        }
+
+        for (quint16 i = 0; i < nIterations; i++) {
+            pbaResult->append((const char *)(pData + nPos), nLength);
+        }
+
+        nPos += nLength;
+    }
+
+    return (nPos == nSize);
+}
+
+bool XLE::expandExepack2(const QByteArray &baSource, QByteArray *pbaResult, qint64 nMaxSize)
+{
+    // EXEPACK2: the two low bits of the first byte select the token
+    //   00: b != 0: (b >> 2) literal bytes; b == 0: next byte = count (0 = end), then one fill byte
+    //   01: WORD: literal count (bits 2-3), then copy length (bits 4-6) + 3 from distance (bits 7-15)
+    //   10: WORD: copy length (bits 2-3) + 3 from distance (bits 4-15)
+    //   11: 24 bits: literal count (bits 2-5), copy length (bits 6-11) from distance (bits 12-23)
+    if (!pbaResult) {
+        return false;
+    }
+
+    pbaResult->clear();
+
+    const quint8 *pData = (const quint8 *)baSource.constData();
+    qint64 nSize = baSource.size();
+    qint64 nPos = 0;
+    QByteArray &baDst = *pbaResult;
+
+    while (nPos < nSize) {
+        quint8 nByte = pData[nPos];
+        quint8 nType = nByte & 3;
+        qint64 nLiteral = 0;
+        qint64 nLiteralOffset = 0;
+        qint64 nCopyLength = 0;
+        qint64 nDistance = 0;
+
+        if (nType == 0) {
+            if (nByte == 0) {
+                if (((nSize - nPos) < 2) || (pData[nPos + 1] == 0)) {
+                    break;  // end of page data
+                }
+
+                if ((nSize - nPos) < 3) {
+                    return false;
+                }
+
+                qint64 nCount = pData[nPos + 1];
+
+                if (nCount > (nMaxSize - baDst.size())) {
+                    return false;
+                }
+
+                baDst.append(QByteArray((qint32)nCount, (char)pData[nPos + 2]));
+                nPos += 3;
+                continue;
+            }
+
+            nLiteral = nByte >> 2;
+            nLiteralOffset = nPos + 1;
+            nPos += 1 + nLiteral;
+        } else if (nType == 1) {
+            if ((nSize - nPos) < 2) {
+                return false;
+            }
+
+            quint32 nWord = pData[nPos] | ((quint32)pData[nPos + 1] << 8);
+            nLiteral = (nWord >> 2) & 3;
+            nCopyLength = ((nWord >> 4) & 7) + 3;
+            nDistance = (nWord >> 7) & 0x1FF;
+            nLiteralOffset = nPos + 2;
+            nPos += 2 + nLiteral;
+        } else if (nType == 2) {
+            if ((nSize - nPos) < 2) {
+                return false;
+            }
+
+            quint32 nWord = pData[nPos] | ((quint32)pData[nPos + 1] << 8);
+            nCopyLength = ((nWord >> 2) & 3) + 3;
+            nDistance = (nWord >> 4) & 0xFFF;
+            nPos += 2;
+        } else {
+            if ((nSize - nPos) < 3) {
+                return false;
+            }
+
+            quint32 nWord = pData[nPos] | ((quint32)pData[nPos + 1] << 8) | ((quint32)pData[nPos + 2] << 16);
+            nLiteral = (nWord >> 2) & 0xF;
+            nCopyLength = (nWord >> 6) & 0x3F;
+            nDistance = (nWord >> 12) & 0xFFF;
+            nLiteralOffset = nPos + 3;
+            nPos += 3 + nLiteral;
+        }
+
+        if (nPos > nSize) {
+            return false;
+        }
+
+        if ((nLiteral + nCopyLength) > (nMaxSize - baDst.size())) {
+            return false;
+        }
+
+        if (nLiteral) {
+            baDst.append((const char *)(pData + nLiteralOffset), (qint32)nLiteral);
+        }
+
+        if (nCopyLength) {
+            if ((nDistance == 0) || (nDistance > baDst.size())) {
+                return false;
+            }
+
+            // Byte by byte: the source may overlap the bytes being written
+            for (qint64 i = 0; i < nCopyLength; i++) {
+                baDst.append(baDst.at((qint32)(baDst.size() - nDistance)));
+            }
+        }
+    }
+
+    return true;
+}
+
 bool XLE::isImportPresent()
 {
     return !getImportStructs().isEmpty();
@@ -1338,7 +2114,9 @@ QVector<XBinary::XIMPORT_STRUCT> XLE::getImportStructs()
         record.nOffset = nCurrentOffset;
         record.nSize = 1 + nLength;
         record.nAddress = (XADDR)-1;
-        record.sLibrary = QString::fromLatin1(read_array(nCurrentOffset + 1, nLength));
+        // Up to the first zero byte, as QString::fromLatin1(QByteArray) does with Qt 5 (Qt 6 keeps the rest)
+        QByteArray baName = read_array(nCurrentOffset + 1, nLength);
+        record.sLibrary = QString::fromLatin1(baName.constData(), (qint32)qstrnlen(baName.constData(), (size_t)baName.size()));
         record.nOrdinal = -1;
         listResult.append(record);
 
@@ -1365,7 +2143,19 @@ QVector<XBinary::XRESOURCE_STRUCT> XLE::getResourceStructs()
     }
 
     const QList<XLE_DEF::o32_obj> listObjects = getObjects();
-    _MEMORY_MAP memoryMap = getMemoryMap();
+    // Map through the page table: only legal (uncompressed) pages have a linear address -> offset relation
+    QList<LE_PAGE_RECORD> listPages = getPageLayout();
+    qint64 nPageSize = getImageVxdHeader_pagesize();
+    QHash<quint64, qint32> mapPageIndex;  // (object << 32 | object page) -> first index in listPages
+
+    for (qint32 i = 0; i < listPages.count(); i++) {
+        quint64 nKey = ((quint64)listPages.at(i).nObject << 32) | listPages.at(i).nObjectPage;
+
+        if (!mapPageIndex.contains(nKey)) {
+            mapPageIndex.insert(nKey, i);
+        }
+    }
+
     listResult.reserve((qint32)nCount);
 
     for (quint32 i = 0; i < nCount; ++i) {
@@ -1383,7 +2173,23 @@ QVector<XBinary::XRESOURCE_STRUCT> XLE::getResourceStructs()
         XRESOURCE_STRUCT record = {};
         record.nSize = nSize;
         record.nAddress = (XADDR)listObjects.at(nObject - 1).o32_base + nObjectOffset;
-        record.nOffset = addressToOffset(&memoryMap, record.nAddress);
+        record.nOffset = -1;
+
+        // The same result as objectOffsetToFileOffset(), with an index instead of a list scan per record
+        if (nPageSize > 0) {
+            quint64 nKey = ((quint64)nObject << 32) | (quint32)(nObjectOffset / nPageSize);
+            qint32 nPageIndex = mapPageIndex.value(nKey, -1);
+
+            if (nPageIndex != -1) {
+                const LE_PAGE_RECORD &page = listPages.at(nPageIndex);
+                qint64 nDelta = nObjectOffset % nPageSize;
+
+                if ((page.pageType == LE_PAGE_TYPE_LEGAL) && page.bIsFileBacked && (nDelta < page.nFileSize)) {
+                    record.nOffset = page.nFileOffset + nDelta;
+                }
+            }
+        }
+
         record.nType = nType;
         record.nID = nName;
         record.sName = QString("Resource_%1").arg(nName);
@@ -1744,153 +2550,99 @@ QList<XBinary::FPART> XLE::getFileParts(quint32 nFileParts, qint32 nLimit, PDSTR
     }
 
     // Segments/objects (treat as segments for file parts)
+    // One part per run of legal pages that are stored linearly (consecutive pages, consecutive file data, full pages
+    // except the last of the run), so that address <-> offset holds inside every part. Iterated, compressed and
+    // zero-filled pages are not linear: their addresses stay virtual. The last run of an object covers the rest of
+    // the object (o32_size) virtually.
     if (nFileParts & FILEPART_SEGMENT) {
         QList<XLE_DEF::o32_obj> objs = getObjects();
-        quint32 nPageSize = getImageVxdHeader_pagesize();
-        quint32 nPages = getImageVxdHeader_mpages();
-        quint32 nLastPageSize = getImageVxdHeader_lastpagesize();
-        qint64 nDataPageOff = getImageVxdHeader_datapage();
-        qint64 nHeaderOffset = getImageVxdHeaderOffset();
-        qint64 nMapOff = -1;
-        if (nHeaderOffset >= 0) {
-            quint32 nObjMap = getImageVxdHeader_objmap();
-            if (nObjMap <= (quint64)(LLONG_MAX - nHeaderOffset)) {
-                nMapOff = nHeaderOffset + (qint64)nObjMap;
-            }
-        }
-        qint64 nLoaderSize = 0;
-        if ((nPages > 0) && (nPageSize > 0) && (nDataPageOff >= 0) && (nDataPageOff < nTotal)) {
-            qint64 nPageSpan = (qint64)(nPages - 1);
-            if (nPageSpan > 0) {
-                qint64 nMaxSpan = (nDataPageOff <= (nTotal - (qint64)nLastPageSize)) ? ((nTotal - (qint64)nDataPageOff - (qint64)nLastPageSize) / (qint64)nPageSize) : -1;
+        QList<LE_PAGE_RECORD> listPages = getPageLayout(pPdStruct);
+        qint64 nPageSize = getImageVxdHeader_pagesize();
+        qint32 nPageIndex = 0;
 
-                if ((nMaxSpan >= 0) && (nPageSpan <= nMaxSpan)) {
-                    nLoaderSize = nDataPageOff + (qint64)(nPages - 1) * (qint64)nPageSize + (qint64)nLastPageSize;
-                } else {
-                    nLoaderSize = nTotal;
-                }
-            } else {
-                nLoaderSize = nDataPageOff + (qint64)nLastPageSize;
-            }
-        }
-        bool bIsLE = isLE();
         for (qint32 i = 0; i < objs.size(); i++) {
-            // Determine object span over pages
-            qint64 nObjMin = -1;
-            qint64 nObjMax = 0;
-            qint64 nMapSize = qMin<qint64>((qint64)objs.at(i).o32_mapsize, (qint64)nPages);
-            qint64 nMapEntrySize = bIsLE ? (qint64)sizeof(XLE_DEF::o16_map) : (qint64)sizeof(XLE_DEF::o32_map);
-            qint64 nMapBasePage = (qint64)objs.at(i).o32_pagemap - 1;
-            if (nMapOff < 0) {
-                continue;
+            QList<FPART> listRuns;
+            FPART run = {};
+            bool bRunOpen = false;
+            bool bRunExtendable = false;
+            quint32 nRunLastPage = 0;
+
+            while ((nPageIndex < listPages.count()) && (listPages.at(nPageIndex).nObject < (quint32)(i + 1))) {
+                nPageIndex++;
             }
 
-            if (nMapBasePage < 0) {
-                continue;
-            }
+            while ((nPageIndex < listPages.count()) && (listPages.at(nPageIndex).nObject == (quint32)(i + 1))) {
+                const LE_PAGE_RECORD &page = listPages.at(nPageIndex);
+                nPageIndex++;
 
-            if ((nTotal - nMapOff) < nMapEntrySize) {
-                continue;
-            }
-            qint64 nMaxMapPage = (nTotal - nMapOff - nMapEntrySize) / nMapEntrySize;
-            qint64 nAvailableMapPages = nMaxMapPage - nMapBasePage + 1;
-
-            if (nAvailableMapPages <= 0) {
-                continue;
-            }
-            nMapSize = qMin<qint64>(nMapSize, nAvailableMapPages);
-
-            if (nMapBasePage > nMaxMapPage) {
-                continue;
-            }
-
-            // Only the e32_mpages entries belong to the page map; later bytes are other tables
-            if (nMapBasePage >= (qint64)nPages) {
-                continue;
-            }
-            nMapSize = qMin<qint64>(nMapSize, (qint64)nPages - nMapBasePage);
-
-            for (qint64 j = 0; j < nMapSize; j++) {
-                qint64 nPageDataOffset = 0;
-                qint64 nThisPageSize = nPageSize;
-                qint64 nMapIndex = nMapBasePage + j;
-                if (nMapIndex > nMaxMapPage) {
-                    break;
-                }
-
-                qint64 nMapEntryOff = nMapOff + nMapIndex * nMapEntrySize;
-                if (nMapEntryOff + nMapEntrySize > nTotal) {
+                if (!page.bIsFileBacked) {
+                    bRunExtendable = false;
                     continue;
                 }
 
-                if (bIsLE) {
-                    XLE_DEF::o16_map m = _read_o16_map(nMapEntryOff);
-                    quint32 nOfs = m.o16_pagenum[2] + (m.o16_pagenum[1] << 8) + ((quint32)m.o16_pagenum[0] << 16);
-                    if (nOfs == 0) {
-                        continue;
-                    }
-                    if (nPageSize == 0) {
-                        continue;
-                    }
+                nMaxOffset = qMax(nMaxOffset, page.nFileOffset + page.nFileSize);
 
-                    if ((nDataPageOff > nTotal) || ((qint64)(nOfs - 1) > ((nTotal - nDataPageOff - 1) / (qint64)nPageSize))) {
-                        continue;
-                    }
+                if (page.pageType != LE_PAGE_TYPE_LEGAL) {
+                    bRunExtendable = false;
+                    continue;
+                }
 
-                    nPageDataOffset = ((qint64)(nOfs - 1) * (qint64)nPageSize) + nDataPageOff;
-                    // For LE, all pages except last have standard page size; clamp to loader end
-                    if ((nLoaderSize > 0) && (nPageDataOffset < nLoaderSize)) {
-                        nThisPageSize = qMin((qint64)nPageSize, nLoaderSize - nPageDataOffset);
-                    }
+                if (bRunOpen && bRunExtendable && (page.nObjectPage == nRunLastPage + 1) && (page.nFileOffset == run.nFileOffset + run.nFileSize)) {
+                    run.nFileSize += page.nFileSize;
                 } else {
-                    XLE_DEF::o32_map m = _read_o32_map(nMapEntryOff);
-                    // Page types 2 (invalid), 3 (zero-filled) and 4 (range) have no data in the file
-                    quint16 nPageType = (quint16)(m.o32_pageflags & 7);
-                    if ((nPageType == 2) || (nPageType == 3) || (nPageType == 4)) {
-                        continue;
-                    }
-                    // LX: the e32_lastpagesize slot is e32_pageshift; o32_pagedataoffset is in (1 << shift) units
-                    // x86 SHL semantics: only the low 5 bits of the shift count (a stored 64 means 0)
-                    quint32 nPageShift = nLastPageSize & 31;
-                    quint64 nPageRel = (quint64)m.o32_pagedataoffset << nPageShift;
-                    if ((nDataPageOff < 0) || (nDataPageOff >= nTotal) || (nPageRel > (quint64)(nTotal - nDataPageOff - 1))) {
-                        continue;
+                    if (bRunOpen) {
+                        listRuns.append(run);
                     }
 
-                    nPageDataOffset = nDataPageOff + (qint64)nPageRel;
-                    nThisPageSize = m.o32_pagesize ? m.o32_pagesize : nPageSize;
+                    run = FPART();
+                    run.filePart = FILEPART_SEGMENT;
+                    run.nFileOffset = page.nFileOffset;
+                    run.nFileSize = page.nFileSize;
+                    run.nVirtualAddress = page.nAddress;
+                    run.sName = QString("%1(%2)").arg(tr("Object")).arg(i + 1);
+                    bRunOpen = true;
                 }
-                // Validate page data offset is within file
-                if ((nPageDataOffset < 0) || (nPageDataOffset >= nTotal)) {
-                    continue;
-                }
-                nThisPageSize = qMin(nThisPageSize, nTotal - nPageDataOffset);
-                if (nThisPageSize <= 0) {
-                    continue;
-                }
-                qint64 nPageEndOffset = nPageDataOffset + nThisPageSize;
-                if (nPageEndOffset < nPageDataOffset) {
-                    continue;
-                }
-                if (nObjMin == -1) nObjMin = nPageDataOffset;
-                nObjMin = qMin(nObjMin, nPageDataOffset);
-                nObjMax = qMax(nObjMax, nPageEndOffset);
+
+                nRunLastPage = page.nObjectPage;
+                bRunExtendable = (page.nFileSize >= nPageSize);
             }
 
-            if (nObjMin >= 0 && nObjMax > nObjMin) {
+            if (bRunOpen) {
+                listRuns.append(run);
+            }
+
+            XADDR nObjectBase = (XADDR)objs.at(i).o32_base;
+            XADDR nObjectEnd = nObjectBase + (XADDR)objs.at(i).o32_size;
+            XADDR nCoveredStart = listRuns.isEmpty() ? nObjectEnd : listRuns.first().nVirtualAddress;
+
+            if (nCoveredStart > nObjectBase) {
+                // No linear file data at the start of the object (zero-filled, iterated or compressed pages, or bss):
+                // the addresses exist, but only virtually
                 FPART rec = {};
                 rec.filePart = FILEPART_SEGMENT;
-                rec.nFileOffset = nObjMin;
-                rec.nFileSize = qMin<qint64>(nTotal - nObjMin, nObjMax - nObjMin);
-                rec.nVirtualAddress = objs.at(i).o32_base;
-                rec.nVirtualSize = rec.nFileSize;
+                rec.nFileOffset = -1;
+                rec.nFileSize = 0;
+                rec.nVirtualAddress = nObjectBase;
+                rec.nVirtualSize = (qint64)(nCoveredStart - nObjectBase);
                 rec.sName = QString("%1(%2)").arg(tr("Object")).arg(i + 1);
                 listResult.append(rec);
                 if ((nLimit != -1) && (listResult.count() >= nLimit)) return listResult;
-                nMaxOffset = qMax(nMaxOffset, rec.nFileOffset + rec.nFileSize);
+            }
+
+            for (qint32 j = 0; j < listRuns.count(); j++) {
+                FPART rec = listRuns.at(j);
+                XADDR nVirtualEnd = (j + 1 < listRuns.count()) ? listRuns.at(j + 1).nVirtualAddress : nObjectEnd;
+
+                rec.nVirtualSize = rec.nFileSize;
+
+                if ((nVirtualEnd > rec.nVirtualAddress) && ((qint64)(nVirtualEnd - rec.nVirtualAddress) > rec.nFileSize)) {
+                    rec.nVirtualSize = (qint64)(nVirtualEnd - rec.nVirtualAddress);
+                }
+
+                listResult.append(rec);
+                if ((nLimit != -1) && (listResult.count() >= nLimit)) return listResult;
             }
         }
-        Q_UNUSED(nPages)
     }
 
     if (nFileParts & FILEPART_OVERLAY) {

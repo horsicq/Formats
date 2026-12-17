@@ -103,5 +103,60 @@ struct o32_map {
     quint16 o32_pagesize;
     quint16 o32_pageflags;
 };
+
+// Windows VxD fields after e32_heapsize (LE only; in LX 0xAC is e32_stacksize and the rest is reserved)
+const quint32 S_IMAGE_VXD_HEADER_TAIL_OFFSET = 0xAC;
+
+struct IMAGE_VXD_HEADER_TAIL {
+    quint8 e32_res3[12];    // +0xAC
+    quint32 e32_winresoff;  // +0xB8 file offset of the Windows resource
+    quint32 e32_winreslen;  // +0xBC
+    quint16 e32_devid;      // +0xC0 device ID for VxD
+    quint16 e32_ddkver;     // +0xC2 DDK version for VxD
+};
+
+const quint32 S_IMAGE_LX_STACKSIZE_OFFSET = 0xAC;  // LX: e32_stacksize
+
+// Object page map flags (o16_pageflags / o32_pageflags)
+const quint16 S_PAGE_VALID = 0x0000;      // legal physical page
+const quint16 S_PAGE_ITERDATA = 0x0001;   // iterated data page (EXEPACK1)
+const quint16 S_PAGE_INVALID = 0x0002;    // invalid page
+const quint16 S_PAGE_ZEROED = 0x0003;     // zero-filled page
+const quint16 S_PAGE_RANGE = 0x0004;      // range of pages
+const quint16 S_PAGE_ITERDATA2 = 0x0005;  // compressed page (EXEPACK2, LX)
+
+// Module format directive table entry (LX)
+struct e32_dir {
+    quint16 dir_number;  // directive number, 0x8000 = resident
+    quint16 dir_length;  // length of the directive data
+    quint32 dir_offset;  // offset of the directive data
+};
+
+const quint16 S_DIRECTIVE_RESIDENT = 0x8000;
+
+// Fixup record source byte
+const quint8 S_NRSTYP = 0x0F;    // source type mask
+const quint8 S_NRSBYT = 0x00;    // byte
+const quint8 S_NRSSEG = 0x02;    // 16-bit selector
+const quint8 S_NRSPTR = 0x03;    // 16:16 pointer
+const quint8 S_NRSOFF = 0x05;    // 16-bit offset
+const quint8 S_NRPTR48 = 0x06;   // 16:32 pointer
+const quint8 S_NROFF32 = 0x07;   // 32-bit offset
+const quint8 S_NRSOFF32 = 0x08;  // 32-bit self-relative offset
+const quint8 S_NRSALIAS = 0x10;  // fixup to 16:16 alias
+const quint8 S_NRCHAIN = 0x20;   // source offset list follows
+
+// Fixup record target flags byte
+const quint8 S_NRRTYP = 0x03;      // target type mask
+const quint8 S_NRRINT = 0x00;      // internal reference
+const quint8 S_NRRORD = 0x01;      // import by ordinal
+const quint8 S_NRRNAM = 0x02;      // import by name
+const quint8 S_NRRENT = 0x03;      // internal entry table
+const quint8 S_NRADD = 0x04;       // additive
+const quint8 S_NRICHAIN = 0x08;    // internal chaining fixup
+const quint8 S_NR32BITOFF = 0x10;  // 32-bit target offset
+const quint8 S_NR32BITADD = 0x20;  // 32-bit additive
+const quint8 S_NR16OBJMOD = 0x40;  // 16-bit object / module number
+const quint8 S_NR8BITORD = 0x80;   // 8-bit import ordinal
 }  // namespace XLE_DEF
 #endif  // XLE_DEF_H
