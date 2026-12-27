@@ -53,8 +53,16 @@ public:
 
     void processRecords(QList<RECORD> *pListRecords, XBinary::PDSTRUCT *pDStruct = nullptr);
 
+    // Collection records belong to one input file. Never replace existing output,
+    // and only remove the source after all copies have succeeded.
+    void processCollectionRecords(const QList<RECORD> &records, XBinary::PDSTRUCT *pDStruct);
+
 signals:
     void errorMessage(const QString &sText);
+
+private:
+    enum class Policy { Replace, Collection };
+    void runRecords(const QList<RECORD> &records, XBinary::PDSTRUCT *pDStruct, Policy policy);
 };
 
 #endif  // XHANDLER_H

@@ -730,23 +730,6 @@ XCLIAssembly::CLI_INFO XCLIAssembly::getCliInfo(bool bFindHidden, PDSTRUCT *pPdS
                             result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Property] > 0x3FFF) {
                             result.metaData.nHasConstantSize = 4;
                         }
-                        if (result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_MethodDef] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Field] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_TypeRef] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_TypeDef] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Param] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_InterfaceImpl] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_MemberRef] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Module] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Property] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Event] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_StandAloneSig] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_ModuleRef] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_TypeSpec] > 0x7FF ||
-                            result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Assembly] > 0x7FF) {
-                            result.metaData.nHasCustomAttributeSize = 4;
-                        }
-
                         if (result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_MethodDef] > 0x1FFF ||
                             result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_MemberRef] > 0x1FFF) {
                             result.metaData.nCustomAttributeTypeSize = 4;
@@ -784,9 +767,10 @@ XCLIAssembly::CLI_INFO XCLIAssembly::getCliInfo(bool bFindHidden, PDSTRUCT *pPdS
                             result.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_MethodDef] > 0x7FFF) {
                             result.metaData.nTypeOrMethodDefSize = 4;
                         }
-                        // HasCustomDebugInformation: 27 tables (5 tag bits)
+                        // Both coded indices reserve five tag bits. HasCustomDebugInformation
+                        // accepts all 22 HasCustomAttribute targets plus five debug tables.
                         {
-                            static const quint32 arrHasCustomDebugInformation[] = {
+                            static const quint32 arrHasCustomAttribute[] = {
                                 XCLIASSEMBLY_DEF::metadata_MethodDef,        XCLIASSEMBLY_DEF::metadata_Field,         XCLIASSEMBLY_DEF::metadata_TypeRef,
                                 XCLIASSEMBLY_DEF::metadata_TypeDef,          XCLIASSEMBLY_DEF::metadata_Param,         XCLIASSEMBLY_DEF::metadata_InterfaceImpl,
                                 XCLIASSEMBLY_DEF::metadata_MemberRef,        XCLIASSEMBLY_DEF::metadata_Module,        XCLIASSEMBLY_DEF::metadata_DeclSecurity,
@@ -794,14 +778,22 @@ XCLIAssembly::CLI_INFO XCLIAssembly::getCliInfo(bool bFindHidden, PDSTRUCT *pPdS
                                 XCLIASSEMBLY_DEF::metadata_ModuleRef,        XCLIASSEMBLY_DEF::metadata_TypeSpec,      XCLIASSEMBLY_DEF::metadata_Assembly,
                                 XCLIASSEMBLY_DEF::metadata_AssemblyRef,      XCLIASSEMBLY_DEF::metadata_File,          XCLIASSEMBLY_DEF::metadata_ExportedType,
                                 XCLIASSEMBLY_DEF::metadata_ManifestResource, XCLIASSEMBLY_DEF::metadata_GenericParam,  XCLIASSEMBLY_DEF::metadata_GenericParamConstraint,
-                                XCLIASSEMBLY_DEF::metadata_MethodSpec,       XCLIASSEMBLY_DEF::metadata_Document,      XCLIASSEMBLY_DEF::metadata_LocalScope,
-                                XCLIASSEMBLY_DEF::metadata_LocalVariable,    XCLIASSEMBLY_DEF::metadata_LocalConstant, XCLIASSEMBLY_DEF::metadata_ImportScope,
+                                XCLIASSEMBLY_DEF::metadata_MethodSpec,
+                            };
+                            static const quint32 arrDebugOnly[] = {
+                                XCLIASSEMBLY_DEF::metadata_Document, XCLIASSEMBLY_DEF::metadata_LocalScope, XCLIASSEMBLY_DEF::metadata_LocalVariable,
+                                XCLIASSEMBLY_DEF::metadata_LocalConstant, XCLIASSEMBLY_DEF::metadata_ImportScope,
                             };
 
-                            const qint32 nNumberOfHcdi = sizeof(arrHasCustomDebugInformation) / sizeof(arrHasCustomDebugInformation[0]);
-
-                            for (qint32 i = 0; i < nNumberOfHcdi; i++) {
-                                if (result.metaData.Tables_TablesNumberOfIndexes[arrHasCustomDebugInformation[i]] > 0x7FF) {
+                            for (quint32 nTable : arrHasCustomAttribute) {
+                                if (result.metaData.Tables_TablesNumberOfIndexes[nTable] > 0x7FF) {
+                                    result.metaData.nHasCustomAttributeSize = 4;
+                                    break;
+                                }
+                            }
+                            result.metaData.nHasCustomDebugInformationSize = result.metaData.nHasCustomAttributeSize;
+                            for (quint32 nTable : arrDebugOnly) {
+                                if (result.metaData.Tables_TablesNumberOfIndexes[nTable] > 0x7FF) {
                                     result.metaData.nHasCustomDebugInformationSize = 4;
                                     break;
                                 }

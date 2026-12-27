@@ -97,6 +97,7 @@ public:
     virtual MODE getMode() override;
     MODE getMode(QList<HUNK> *pListHunks, PDSTRUCT *pPdStruct);
 
+    using XBinary::_getEntryPointAddress;
     XADDR _getEntryPointAddress(QList<HUNK> *pListHunks, PDSTRUCT *pPdStruct);
 
     QList<HUNK> getHunks(PDSTRUCT *pPdStruct = nullptr);

@@ -744,6 +744,12 @@ public:
     virtual XBinary *createInstance(QIODevice *pDevice, bool bIsImage = false, XADDR nModuleAddress = -1) override;
 
 private:
+    // Keep the base overload's default argument out of section queries such as getSymbolRecords(0).
+    QList<XBinary::SYMBOL_RECORD> getSymbolRecords(_MEMORY_MAP *pMemoryMap, SYMBOL_TYPE symbolType) override
+    {
+        return XBinary::getSymbolRecords(pMemoryMap, symbolType);
+    }
+
     INTERNAL_INFO m_internalInfo;
 };
 

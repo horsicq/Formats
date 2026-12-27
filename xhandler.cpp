@@ -52,7 +52,35 @@ void XHandler::addRecord_Move(QList<RECORD> *pListRecords, const QString &sFilen
 
 void XHandler::processRecords(QList<RECORD> *pListRecords, XBinary::PDSTRUCT *pDStruct)
 {
-    if (!pListRecords) return;
+    if (pListRecords) {
+        runRecords(*pListRecords, pDStruct, Policy::Replace);
+    }
+}
+
+void XHandler::processCollectionRecords(const QList<RECORD> &records, XBinary::PDSTRUCT *pDStruct)
+{
+    runRecords(records, pDStruct, Policy::Collection);
+}
+
+void XHandler::runRecords(const QList<RECORD> &records, XBinary::PDSTRUCT *pDStruct, Policy policy)
+{
+    if (records.isEmpty()) return;
+
+    const bool bCollection = policy == Policy::Collection;
+    if (bCollection) {
+        // Only a copy batch for a single source can end in a removal.
+        const QString source = records.first().mapOptions.value(RECORD_OPTION_FILENAME_SOURCE).toString();
+        for (int i = 0; i < records.size(); ++i) {
+            const RECORD &record = records.at(i);
+            const bool validAction = record.xhandler == XHANDLER_COPY ||
+                                     (record.xhandler == XHANDLER_MOVE && records.size() == 1) ||
+                                     (record.xhandler == XHANDLER_REMOVE && i > 0 && i == records.size() - 1);
+            if (!validAction || source.isEmpty() || record.mapOptions.value(RECORD_OPTION_FILENAME_SOURCE).toString() != source) {
+                emit errorMessage(tr("Invalid collection transfer list"));
+                return;
+            }
+        }
+    }
 
     XBinary::PDSTRUCT pdStructEmpty = XBinary::createPdStruct();
     if (!pDStruct) {
@@ -61,34 +89,45 @@ void XHandler::processRecords(QList<RECORD> *pListRecords, XBinary::PDSTRUCT *pD
     const XBinary::PDSTRUCTLIFETIME progressLifetime = XBinary::retainPdStructLifetime(pDStruct);
     if (!progressLifetime.isValid()) return;
 
-    qint32 _nFreeIndex = XBinary::reservePdStructRecord(pDStruct, pListRecords->size());
+    qint32 _nFreeIndex = XBinary::reservePdStructRecord(pDStruct, records.size());
 
-    for (qint32 i = 0; i < pListRecords->size(); i++) {
+    QSet<QString> copied;
+    bool bTransferFailed = false;
+    for (const RECORD &record : records) {
         if (!XBinary::isPdStructNotCanceled(pDStruct)) {
             break;
         }
 
-        const RECORD &record = pListRecords->at(i);
         const QString sSource = QDir::cleanPath(record.mapOptions.value(RECORD_OPTION_FILENAME_SOURCE).toString());
         const QString sDest = QDir::cleanPath(record.mapOptions.value(RECORD_OPTION_FILENAME_DEST).toString());
 
         if (record.xhandler == XHANDLER_REMOVE) {
+            if (bCollection && (bTransferFailed || copied.isEmpty())) {
+                break;
+            }
             if (!QFile::remove(sSource)) {
                 emit errorMessage(QString("%1: %2").arg(tr("Cannot remove file"), sSource));
             }
-        } else if (record.xhandler == XHANDLER_COPY) {
-            if (QFile::exists(sDest)) {
-                QFile::remove(sDest);
-            }
-            if (!QFile::copy(sSource, sDest)) {
-                emit errorMessage(QString("%1: %2").arg(tr("Cannot copy file"), sSource));
-            }
-        } else if (record.xhandler == XHANDLER_MOVE) {
-            if (QFile::exists(sDest)) {
-                QFile::remove(sDest);
-            }
-            if (!QFile::rename(sSource, sDest)) {
-                emit errorMessage(QString("%1: %2").arg(tr("Cannot move file"), sSource));
+        } else if (record.xhandler == XHANDLER_COPY || record.xhandler == XHANDLER_MOVE) {
+            // Different detections of the same input can expand to the same output path.
+            if (!bCollection || !copied.contains(sDest)) {
+                const bool bMove = record.xhandler == XHANDLER_MOVE;
+                if (!bCollection && QFile::exists(sDest)) {
+                    QFile::remove(sDest);
+                }
+
+                // QFile refuses to replace an existing destination. Check links
+                // as well, including dangling links and aliases of the source.
+                const bool bOccupied = bCollection && (QFile::exists(sDest) || QFileInfo(sDest).isSymLink());
+                const bool bSuccess = !bOccupied && (bMove ? QFile::rename(sSource, sDest) : QFile::copy(sSource, sDest));
+                if (!bSuccess) {
+                    bTransferFailed = true;
+                    const QString reason = bMove ? tr("Cannot move file") : tr("Cannot copy file");
+                    const QString path = bCollection ? sSource + " -> " + sDest : sSource;
+                    emit errorMessage(QString("%1: %2").arg(reason, path));
+                } else if (bCollection && !bMove) {
+                    copied.insert(sDest);
+                }
             }
         }
 
