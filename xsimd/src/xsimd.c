@@ -746,7 +746,7 @@ int xsimd_compare_sigbytes(const void* pSigBytes, xsimd_int64 nSigBytesSize, con
     }
     
 #ifdef XSIMD_CUDA
-    if ((g_nEnabledFeatures & XSIMD_FEATURE_CUDA) && nPatternLength >= 8 && nDataSize >= 32) {
+    if ((g_nEnabledFeatures & XSIMD_FEATURE_CUDA) && nPatternLength >= 8 && nDataSize >= XSIMD_CUDA_MIN_SIZE) {
         int nCudaResult = _xsimd_compare_sigbytes_CUDA((const xsimd_uint8*)pSigBytes, nSigBytesSize,
                                                         (const xsimd_uint8*)pData, nDataSize,
                                                         (const xsimd_uint8*)pAlphaNumTable);
