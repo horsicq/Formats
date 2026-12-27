@@ -176,14 +176,18 @@ qint64 XAmigaHunk::_getHunkSize(qint64 nOffset, PDSTRUCT *pPdStruct)
     nCurrentOffset += 4;
 
     if (nId == XAMIGAHUNK_DEF::HUNK_HEADER) {
-        quint32 nEndOfList = read_uint32(nCurrentOffset, true);
-
-        if (nEndOfList) {
-            // Resident library names
-            // QString sName = read_ansiString(nCurrentOffset);
-        } else {
+        // Resident library names: a size in longwords and the name, up to a zero size
+        while (XBinary::isPdStructNotCanceled(pPdStruct) && checkOffsetSize(nCurrentOffset, 4)) {
+            const quint32 nNameLongs = read_uint32(nCurrentOffset, true);
             nCurrentOffset += 4;
+
+            if (nNameLongs == 0) {
+                break;
+            }
+
+            nCurrentOffset += (qint64)nNameLongs * 4;
         }
+
         qint32 nTableSize = read_uint32(nCurrentOffset + 0, true);
         qint32 nFirstLoaded = read_int32(nCurrentOffset + 4, true);
         qint32 nLastLoaded = read_int32(nCurrentOffset + 8, true);
@@ -197,8 +201,13 @@ qint64 XAmigaHunk::_getHunkSize(qint64 nOffset, PDSTRUCT *pPdStruct)
         nTableSize = qMin(nTableSize, nLastLoaded - nFirstLoaded);
 
         for (qint32 i = 0; i <= nTableSize; i++) {
-            listSizes.append(read_uint32(nCurrentOffset, true));
+            const quint32 nHunkSize = read_uint32(nCurrentOffset, true);
+            listSizes.append(nHunkSize);
             nCurrentOffset += 4;
+
+            if ((nHunkSize & 0xC0000000) == 0xC0000000) {  // The memory attributes follow
+                nCurrentOffset += 4;
+            }
         }
     } else if ((nId == XAMIGAHUNK_DEF::HUNK_CODE) || (nId == XAMIGAHUNK_DEF::HUNK_DATA) || (nId == XAMIGAHUNK_DEF::HUNK_PPC_CODE)) {
         quint32 nCodeSize = read_uint32(nCurrentOffset, true);
@@ -218,6 +227,20 @@ qint64 XAmigaHunk::_getHunkSize(qint64 nOffset, PDSTRUCT *pPdStruct)
             nCurrentOffset += 4;
             nCurrentOffset += (nRelocSize * 4);
         }
+    } else if ((nId == XAMIGAHUNK_DEF::HUNK_RELOC32SHORT) || (nId == XAMIGAHUNK_DEF::HUNK_DREL32EXE)) {
+        // The same list in 16-bit words, padded to a longword
+        while (XBinary::isPdStructNotCanceled(pPdStruct) && checkOffsetSize(nCurrentOffset, 2)) {
+            const quint16 nRelocSize = read_uint16(nCurrentOffset, true);
+            nCurrentOffset += 2;
+
+            if (nRelocSize == 0) {
+                break;
+            }
+
+            nCurrentOffset += 2 + (qint64)nRelocSize * 2;
+        }
+
+        nCurrentOffset = nOffset + XBinary::align_up(nCurrentOffset - nOffset, 4);
     } else if ((nId == XAMIGAHUNK_DEF::HUNK_UNIT) || (nId == XAMIGAHUNK_DEF::HUNK_NAME)) {
         const quint32 nNameSize = read_uint32(nCurrentOffset, true);
         nCurrentOffset += 4 + (qint64)nNameSize * 4;

@@ -105,8 +105,8 @@ bool XJpeg::isValid(PDSTRUCT *pPdStruct)
 
     if (getSize() >= JPEG_MIN_SIZE) {
         _MEMORY_MAP memoryMap = XBinary::getMemoryMap(MAPMODE_UNKNOWN, pPdStruct);
-        bIsValid = compareSignature(&memoryMap, "FFD8FFE0....'JFIF'00", 0, pPdStruct) || compareSignature(&memoryMap, "FFD8FFE1....'Exif'00", 0, pPdStruct) ||
-                   compareSignature(&memoryMap, "FFD8FFDB", 0, pPdStruct);
+        // Any segment may follow SOI (XMP, ICC, Photoshop, a comment): the chunks up to EOI tell a JPEG
+        bIsValid = compareSignature(&memoryMap, "FFD8FF", 0, pPdStruct);
 
         if (bIsValid && XBinary::isPdStructNotCanceled(pPdStruct)) {
             const QList<CHUNK> listChunks = getChunks(pPdStruct);

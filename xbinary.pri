@@ -10,6 +10,7 @@ DEPENDPATH += $$PWD/exec
 HEADERS += \
     $$PWD/subdevice.h \
     $$PWD/xbinary.h \
+    $$PWD/xcodepages.h \
     $$PWD/xbinary_def.h \
     $$PWD/xhandler.h \
     $$PWD/xiodevice.h

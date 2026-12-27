@@ -27,6 +27,31 @@ XBinary::XCONVERT _TABLE_XDOS16_STRUCTID[] = {
     {XDOS16::STRUCTID_PAYLOAD, "PAYLOAD", QString("Payload")},
 };
 
+namespace {
+const qint64 DOS16_MIN_SIZE = 6;  // e_magic, e_cblp, e_cp
+
+// Offset of the record after the BW or MF record at nOffset, or -1 when the chain ends there: every link has to
+// lead forward and stay inside the file, so a damaged one cannot loop.
+qint64 getNextChainOffset(XBinary *pBinary, qint64 nOffset, quint16 nSignature, qint64 nSize)
+{
+    qint64 nResult = -1;
+
+    if (nSignature == 0x5742) {  // BW
+        nResult = pBinary->read_uint32(nOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+    } else if (nSignature == 0x464D) {  // MF
+        nResult = nOffset + (qint64)pBinary->read_uint32(nOffset + 2);
+    }
+
+    return ((nResult > nOffset) && (nResult < nSize)) ? nResult : -1;
+}
+
+// The BW header itself has to be inside the file.
+bool isHeaderPresent(qint64 nOffset, qint64 nSize)
+{
+    return (nSize - nOffset) >= (qint64)sizeof(XMSDOS_DEF::dos16m_exe_header);
+}
+}  // namespace
+
 XDOS16::XDOS16(QIODevice *pDevice) : XArchive(pDevice)
 {
 }
@@ -41,7 +66,7 @@ bool XDOS16::isValid(PDSTRUCT *pPdStruct)
 
     bool bResult = false;
 
-    if (getSize() > 1024) {
+    if (getSize() >= DOS16_MIN_SIZE) {
         if (read_uint16(0) == XMSDOS_DEF::S_IMAGE_DOS_SIGNATURE_MZ) {
             bResult = (getFileType() != FT_UNKNOWN);
         }
@@ -70,15 +95,15 @@ quint64 XDOS16::getNumberOfRecords(PDSTRUCT *pPdStruct)
     if (nCP > 0) {
         nResult = 1;
         qint64 nSignatureOffset = (nCP - 1) * 512 + nCblp;
-        if (nSize - nSignatureOffset) {
-            while (true) {
+        if (nSize - nSignatureOffset > 0) {
+            while (nSignatureOffset != -1) {
                 quint16 nSignature = read_uint16(nSignatureOffset);
 
-                if (nSignature == 0x5742) {  // BW
-                    nSignatureOffset = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+                if ((nSignature == 0x5742) && isHeaderPresent(nSignatureOffset, nSize)) {  // BW
+                    nSignatureOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
                     nResult++;
                 } else if (nSignature == 0x464D) {  // MF - find info
-                    nSignatureOffset += read_uint32(nSignatureOffset + 2);
+                    nSignatureOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
                 } else if (nSignature == 0x5A4D) {  // MZ
                     nResult++;
                     break;
@@ -134,15 +159,14 @@ QList<XArchive::RECORD> XDOS16::getRecords(qint32 nLimit, PDSTRUCT *pPdStruct)
             return listResult;
         }
 
-        if (nSize - nSignatureOffset) {
-            while (true) {
+        if (nSize - nSignatureOffset > 0) {
+            while (nSignatureOffset != -1) {
                 quint16 nSignature = read_uint16(nSignatureOffset);
 
-                if (nSignature == 0x5742) {  // BW
-                    qint64 nNewSignatureOffset = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+                if ((nSignature == 0x5742) && isHeaderPresent(nSignatureOffset, nSize)) {  // BW
+                    const qint64 nNextOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
+                    const qint64 nNewSignatureOffset = (nNextOffset != -1) ? nNextOffset : nSize;
                     QString sName = read_ansiString(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, EXP_path));
-
-                    nNewSignatureOffset = qMin(nNewSignatureOffset, nSize);
 
                     RECORD record = {};
 
@@ -158,9 +182,9 @@ QList<XArchive::RECORD> XDOS16::getRecords(qint32 nLimit, PDSTRUCT *pPdStruct)
                         break;
                     }
 
-                    nSignatureOffset = nNewSignatureOffset;
+                    nSignatureOffset = nNextOffset;
                 } else if (nSignature == 0x464D) {  // MF - find info
-                    nSignatureOffset += read_uint32(nSignatureOffset + 2);
+                    nSignatureOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
                 } else if (nSignature == 0x5A4D) {  // MZ
                     RECORD record = {};
 
@@ -376,16 +400,16 @@ QList<XBinary::FPART> XDOS16::getFileParts(quint32 nFileParts, qint32 nLimit, PD
             if (!isOffsetValid(nCur + 1)) break;
             quint16 nSig = read_uint16(nCur);
 
-            if (nSig == 0x5742) {  // BW
-                qint64 nNext = read_uint32(nCur + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+            if ((nSig == 0x5742) && isHeaderPresent(nCur, nFileSize)) {  // BW
+                const qint64 nNextOffset = getNextChainOffset(this, nCur, nSig, nFileSize);
+                const qint64 nNext = (nNextOffset != -1) ? nNextOffset : nFileSize;
                 QString sName = read_ansiString(nCur + offsetof(XMSDOS_DEF::dos16m_exe_header, EXP_path));
-                if ((nNext <= 0) || (nNext > nFileSize)) nNext = nFileSize;  // clamp
 
                 if ((nFileParts & FILEPART_REGION) && dos16CanAppendPart(nLimit, listResult)) {
                     FPART part = {};
                     part.filePart = FILEPART_REGION;
                     part.nFileOffset = nCur;
-                    part.nFileSize = qMax<qint64>(0, nNext - nCur);
+                    part.nFileSize = nNext - nCur;
                     part.nVirtualAddress = XADDR_MAX;
                     part.sName = sName.isEmpty() ? (tr("Segment") + QString(" %1")).arg(nIndex) : sName;
                     listResult.append(part);
@@ -394,8 +418,8 @@ QList<XBinary::FPART> XDOS16::getFileParts(quint32 nFileParts, qint32 nLimit, PD
                 nCur = nNext;
                 nIndex++;
             } else if (nSig == 0x464D) {  // MF - info block, skip length at +2
-                qint64 nSkip = read_uint32(nCur + 2);
-                nCur += qMax<qint64>(0, nSkip);
+                nCur = getNextChainOffset(this, nCur, nSig, nFileSize);
+                if (nCur == -1) break;
             } else if (nSig == 0x5A4D) {  // MZ payload
                 if ((nFileParts & (FILEPART_REGION | FILEPART_DATA)) && dos16CanAppendPart(nLimit, listResult)) {
                     FPART data = {};
@@ -446,17 +470,17 @@ XBinary::FT XDOS16::getFileType()
 
     if (nCP > 0) {
         qint64 nSignatureOffset = (nCP - 1) * 512 + nCblp;
-        if (nSize - nSignatureOffset) {
+        if (nSize - nSignatureOffset > 0) {
             bool bBW = false;
-            while (true) {
+            while (nSignatureOffset != -1) {
                 quint16 nSignature = read_uint16(nSignatureOffset);
 
-                if (nSignature == 0x5742) {  // BW
+                if ((nSignature == 0x5742) && isHeaderPresent(nSignatureOffset, nSize)) {  // BW
                     bBW = true;
                     result = FT_DOS16M;
-                    nSignatureOffset = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+                    nSignatureOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
                 } else if (nSignature == 0x464D) {  // MF - find info
-                    nSignatureOffset += read_uint32(nSignatureOffset + 2);
+                    nSignatureOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
                 } else if (nSignature == 0x5A4D) {  // MZ
                     qint64 nSignatureOffsetOpt = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::IMAGE_DOS_HEADEREX, e_lfanew));
                     quint16 nSignatureOpt = read_uint16(nSignatureOffsetOpt + nSignatureOffset);
@@ -523,15 +547,14 @@ XBinary::_MEMORY_MAP XDOS16::getMemoryMap(XBinary::MAPMODE mapMode, PDSTRUCT *pP
             result.listRecords.append(record);
         }
 
-        if (nSize - nSignatureOffset) {
-            while (true) {
+        if (nSize - nSignatureOffset > 0) {
+            while (nSignatureOffset != -1) {
                 quint16 nSignature = read_uint16(nSignatureOffset);
 
-                if (nSignature == 0x5742) {  // BW
-                    qint64 nNewSignatureOffset = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+                if ((nSignature == 0x5742) && isHeaderPresent(nSignatureOffset, nSize)) {  // BW
+                    const qint64 nNextOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
+                    const qint64 nNewSignatureOffset = (nNextOffset != -1) ? nNextOffset : nSize;
                     QString sName = read_ansiString(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, EXP_path));
-
-                    nNewSignatureOffset = qMin(nNewSignatureOffset, nSize);
 
                     _MEMORY_RECORD record = {};
                     record.nSize = nNewSignatureOffset - nSignatureOffset;
@@ -543,10 +566,10 @@ XBinary::_MEMORY_MAP XDOS16::getMemoryMap(XBinary::MAPMODE mapMode, PDSTRUCT *pP
 
                     result.listRecords.append(record);
 
-                    nSignatureOffset = nNewSignatureOffset;
+                    nSignatureOffset = nNextOffset;
                 } else if (nSignature == 0x464D) {  // MF - find info
                     // TODO
-                    nSignatureOffset += read_uint32(nSignatureOffset + 2);
+                    nSignatureOffset = getNextChainOffset(this, nSignatureOffset, nSignature, nSize);
                 } else if (nSignature == 0x5A4D) {  // MZ
                     _MEMORY_RECORD record = {};
                     record.nSize = nSize - nSignatureOffset;

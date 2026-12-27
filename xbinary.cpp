@@ -20,6 +20,7 @@
  */
 #include "xbinary.h"
 #include "subdevice.h"
+#include "xcodepages.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -6605,28 +6606,93 @@ QString XBinary::_read_utf8String(qint64 nOffset, char *pData, qint32 nDataSize,
     return sResult;
 }
 
-static QString decodeWindows1250(const QByteArray &baData)
+static const quint16 *getCodePageHighBytes(const QString &sCodePage)
 {
-    // QTextCodec availability is build-dependent even in Qt 5. Keep the
-    // Windows-1250 contract used by persisted MS_RECORD metadata deterministic
-    // on every supported host instead of falling back to locale/Latin-1.
-    static const quint16 g_anWindows1250HighBytes[128] = {
-        0x20AC, 0xFFFD, 0x201A, 0xFFFD, 0x201E, 0x2026, 0x2020, 0x2021, 0xFFFD, 0x2030, 0x0160, 0x2039, 0x015A, 0x0164, 0x017D, 0x0179, 0xFFFD, 0x2018, 0x2019,
-        0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0161, 0x203A, 0x015B, 0x0165, 0x017E, 0x017A, 0x00A0, 0x02C7, 0x02D8, 0x0141, 0x00A4, 0x0104,
-        0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x015E, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x017B, 0x00B0, 0x00B1, 0x02DB, 0x0142, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8,
-        0x0105, 0x015F, 0x00BB, 0x013D, 0x02DD, 0x013E, 0x017C, 0x0154, 0x00C1, 0x00C2, 0x0102, 0x00C4, 0x0139, 0x0106, 0x00C7, 0x010C, 0x00C9, 0x0118, 0x00CB,
-        0x011A, 0x00CD, 0x00CE, 0x010E, 0x0110, 0x0143, 0x0147, 0x00D3, 0x00D4, 0x0150, 0x00D6, 0x00D7, 0x0158, 0x016E, 0x00DA, 0x0170, 0x00DC, 0x00DD, 0x0162,
-        0x00DF, 0x0155, 0x00E1, 0x00E2, 0x0103, 0x00E4, 0x013A, 0x0107, 0x00E7, 0x010D, 0x00E9, 0x0119, 0x00EB, 0x011B, 0x00ED, 0x00EE, 0x010F, 0x0111, 0x0144,
-        0x0148, 0x00F3, 0x00F4, 0x0151, 0x00F6, 0x00F7, 0x0159, 0x016F, 0x00FA, 0x0171, 0x00FC, 0x00FD, 0x0163, 0x02D9,
+    static const struct {
+        const char *pszName;
+        const quint16 *pTable;
+    } g_records[] = {
+        {"CP437", XCodePages::g_anCP437},           {"IBM437", XCodePages::g_anCP437},       {"CP850", XCodePages::g_anCP850},
+        {"IBM850", XCodePages::g_anCP850},          {"CP1250", XCodePages::g_anCP1250},      {"Windows-1250", XCodePages::g_anCP1250},
+        {"CP1251", XCodePages::g_anCP1251},         {"Windows-1251", XCodePages::g_anCP1251}, {"CP1252", XCodePages::g_anCP1252},
+        {"Windows-1252", XCodePages::g_anCP1252},
     };
 
+    for (const auto &record : g_records) {
+        if (sCodePage.compare(QLatin1String(record.pszName), Qt::CaseInsensitive) == 0) {
+            return record.pTable;
+        }
+    }
+
+    return nullptr;
+}
+
+static bool isCodePageName(const QString &sCodePage, const QStringList &listNames)
+{
+    return listNames.contains(sCodePage, Qt::CaseInsensitive);
+}
+
+static QString decodeSingleByte(const QByteArray &baData, const quint16 *pHighBytes)
+{
     QString sResult;
     sResult.reserve(baData.size());
 
     for (char cValue : baData) {
         const quint8 nValue = (quint8)cValue;
-        const quint16 nUnicode = (nValue < 0x80) ? (quint16)nValue : g_anWindows1250HighBytes[nValue - 0x80];
+        const quint16 nUnicode = (nValue < 0x80) ? (quint16)nValue : pHighBytes[nValue - 0x80];
+        if ((nUnicode == 0) || (nUnicode == 0xFFFD)) break;
         sResult.append(QChar(nUnicode));
+    }
+
+    return sResult;
+}
+
+static QString decodeCP932(const QByteArray &baData)
+{
+    QString sResult;
+    const qint64 nSize = baData.size();
+
+    for (qint64 i = 0; i < nSize; i++) {
+        const quint8 nLead = (quint8)baData.at(i);
+        quint16 nUnicode = (nLead < 0x80) ? (quint16)nLead : XCodePages::g_anCP932[nLead - 0x80];
+
+        if (((nLead >= 0x81) && (nLead <= 0x9F)) || ((nLead >= 0xE0) && (nLead <= 0xFC))) {
+            const quint8 nTrail = ((i + 1) < nSize) ? (quint8)baData.at(i + 1) : 0;
+            const qint32 nRow = (nLead <= 0x9F) ? (nLead - 0x81) : (nLead - 0xE0 + 31);
+            nUnicode = ((nTrail >= 0x40) && (nTrail <= 0xFC)) ? XCodePages::g_anCP932Double[nRow * 189 + (nTrail - 0x40)] : 0xFFFD;
+            i++;
+        }
+
+        if ((nUnicode == 0) || (nUnicode == 0xFFFD)) break;
+        sResult.append(QChar(nUnicode));
+    }
+
+    return sResult;
+}
+
+static QString decodeUtf16(const QByteArray &baData, bool bIsBigEndian)
+{
+    QString sResult;
+    const qint64 nSize = baData.size();
+    ushort nHigh = 0;
+
+    for (qint64 i = 0; (i + 1) < nSize; i += 2) {
+        const quint8 nFirst = (quint8)baData.at(i);
+        const quint8 nSecond = (quint8)baData.at(i + 1);
+        const ushort nValue = bIsBigEndian ? (ushort)((nFirst << 8) | nSecond) : (ushort)((nSecond << 8) | nFirst);
+
+        if (nHigh) {
+            if (!QChar::isLowSurrogate(nValue)) break;
+            sResult.append(QChar(nHigh));
+            sResult.append(QChar(nValue));
+            nHigh = 0;
+        } else if (QChar::isHighSurrogate(nValue)) {
+            nHigh = nValue;
+        } else if ((nValue == 0) || (nValue == 0xFFFD) || QChar::isLowSurrogate(nValue)) {
+            break;
+        } else if ((i > 0) || (nValue != 0xFEFF)) {
+            sResult.append(QChar(nValue));
+        }
     }
 
     return sResult;
@@ -6637,8 +6703,18 @@ QString XBinary::read_codePageString(qint64 nOffset, qint64 nMaxByteSize, const 
     QString sResult;
     QByteArray baData = read_array(nOffset, nMaxByteSize);
 
-    if (sCodePage.compare(QStringLiteral("Windows-1250"), Qt::CaseInsensitive) == 0) {
-        sResult = decodeWindows1250(baData);
+    if (const quint16 *pHighBytes = getCodePageHighBytes(sCodePage)) {
+        sResult = decodeSingleByte(baData, pHighBytes);
+    } else if (isCodePageName(sCodePage, {"CP932", "Shift_JIS", "Shift-JIS", "SJIS", "MS_Kanji"})) {
+        sResult = decodeCP932(baData);
+    } else if (isCodePageName(sCodePage, {"ISO-8859-1", "ISO8859-1", "Latin1"})) {
+        sResult = QString::fromLatin1(baData);
+    } else if (isCodePageName(sCodePage, {"UTF-8", "UTF8"})) {
+        sResult = QString::fromUtf8(baData);
+        if (sResult.startsWith(QChar(0xFEFF))) sResult.remove(0, 1);
+    } else if (isCodePageName(sCodePage, {"UTF-16", "UTF-16LE", "UTF-16BE"})) {
+        const bool bIsBigEndian = sCodePage.endsWith(QLatin1String("BE"), Qt::CaseInsensitive) || ((sCodePage.size() == 6) && baData.startsWith("\xFE\xFF"));
+        sResult = decodeUtf16(baData, bIsBigEndian);
     } else {
 #if (QT_VERSION_MAJOR < 6) || defined(QT_CORE5COMPAT_LIB)
         QTextCodec *pCodec = QTextCodec::codecForName(sCodePage.toLatin1().data());
@@ -14010,12 +14086,16 @@ QSet<XBinary::FT> XBinary::getFileTypes(quint32 nFTFlags)
                         while (true) {
                             quint16 nSignature = read_uint16(nSignatureOffset);
 
-                            if (nSignature == 0x5742) {  // BW
+                            if ((nSignature == 0x5742) && ((nSize - nSignatureOffset) >= (qint64)sizeof(XMSDOS_DEF::dos16m_exe_header))) {  // BW
                                 bBW = true;
                                 b16M = true;
-                                nSignatureOffset = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+                                qint64 nNextOffset = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::dos16m_exe_header, next_header_pos));
+                                if ((nNextOffset <= nSignatureOffset) || (nNextOffset >= nSize)) break;  // The last header, or a damaged link
+                                nSignatureOffset = nNextOffset;
                             } else if (nSignature == 0x464D) {  // MF - find info
-                                nSignatureOffset += read_uint32(nSignatureOffset + 2);
+                                quint32 nSkip = read_uint32(nSignatureOffset + 2);
+                                if ((nSkip == 0) || (nSkip >= (nSize - nSignatureOffset))) break;
+                                nSignatureOffset += nSkip;
                             } else if (nSignature == 0x5A4D) {  // MZ
                                 qint64 nSignatureOffsetOpt = read_uint32(nSignatureOffset + offsetof(XMSDOS_DEF::IMAGE_DOS_HEADEREX, e_lfanew));
                                 quint16 nSignatureOpt = read_uint16(nSignatureOffsetOpt + nSignatureOffset);

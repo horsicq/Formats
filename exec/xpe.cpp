@@ -686,7 +686,8 @@ XBinary::OFFSETSIZE XPE::getSignOffsetSize()
     osSecurity.nOffset = idSecurity.VirtualAddress;
     osSecurity.nSize = idSecurity.Size;
 
-    if (checkOffsetSize(osSecurity)) {
+    // The directory holds a file offset: 0 means that there is no signature, whatever the size says
+    if ((osSecurity.nOffset > 0) && checkOffsetSize(osSecurity)) {
         osResult = osSecurity;
     }
 

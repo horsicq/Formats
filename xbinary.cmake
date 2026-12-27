@@ -7,6 +7,7 @@ set(XBINARY_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/xbinary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/xbinary.h
     ${CMAKE_CURRENT_LIST_DIR}/xbinary_def.h
+    ${CMAKE_CURRENT_LIST_DIR}/xcodepages.h
     ${CMAKE_CURRENT_LIST_DIR}/xhandler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/xhandler.h
     ${CMAKE_CURRENT_LIST_DIR}/xiodevice.cpp
