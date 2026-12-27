@@ -141,6 +141,7 @@ public:
 private:
     qint64 _getStructuredSize(PDSTRUCT *pPdStruct);
     CHUNK _readChunk(qint64 nOffset);
+    qint64 _getIHDROffset();
     bool _isChunkCRCValid(const CHUNK &chunk, PDSTRUCT *pPdStruct);
     static bool _writeChunk(QIODevice *pDevice, const QString &sChunkType, const QByteArray &data);
     static QByteArray _compressData(const QByteArray &data);

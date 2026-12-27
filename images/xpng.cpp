@@ -115,7 +115,7 @@ qint64 XPNG::_getStructuredSize(PDSTRUCT *pPdStruct)
         return 0;
     }
 
-    const CHUNK chunk = _readChunk(8);
+    const CHUNK chunk = _readChunk(_getIHDROffset());
 
     if (!chunk.bValid || (chunk.sName != "IHDR") || (chunk.nDataSize != 13)) {
         return 0;
@@ -155,9 +155,11 @@ qint64 XPNG::_getStructuredSize(PDSTRUCT *pPdStruct)
         nOffset += 12 + currentChunk.nDataSize;
 
         if (currentChunk.sName == "IHDR") {
-            if (currentChunk.nDataOffset != 16) {
+            if (currentChunk.nDataOffset != chunk.nDataOffset) {
                 return 0;
             }
+        } else if ((currentChunk.sName == "CgBI") && (currentChunk.nDataOffset == 16)) {
+            // Xcode puts it before IHDR in the PNGs of iOS and macOS bundles
         } else if (currentChunk.sName == "PLTE") {
             const quint32 nPaletteEntries = currentChunk.nDataSize / 3;
             if (bHasPalette || bHasImageData || (currentChunk.nDataSize == 0) || ((currentChunk.nDataSize % 3) != 0) || (nPaletteEntries > 256) ||
@@ -285,7 +287,7 @@ QVector<XBinary::XMETADATA_STRUCT> XPNG::getMetadataStructs()
     qint64 nOffset = 8;
     qint32 nChunkCount = 0;
 
-    const CHUNK ihdr = _readChunk(nOffset);
+    const CHUNK ihdr = _readChunk(_getIHDROffset());
     if (ihdr.bValid && (ihdr.sName == QString("IHDR")) && (ihdr.nDataSize == 13) && _isChunkCRCValid(ihdr, nullptr)) {
         const XMetadataAppender appendMetadata(this, &listResult, ihdr.nDataOffset);
 
@@ -345,6 +347,14 @@ XBinary::_MEMORY_MAP XPNG::getMemoryMap(MAPMODE mapMode, PDSTRUCT *pPdStruct)
     }
 
     return result;
+}
+
+qint64 XPNG::_getIHDROffset()
+{
+    // IHDR is the first chunk after the PNG signature; Apple's PNGs have CgBI before it
+    const CHUNK chunk = _readChunk(8);
+
+    return (chunk.bValid && (chunk.sName == "CgBI")) ? (8 + 12 + chunk.nDataSize) : 8;
 }
 
 XPNG::CHUNK XPNG::_readChunk(qint64 nOffset)
@@ -708,8 +718,7 @@ XPNG::IHDR XPNG::getIHDR(PDSTRUCT *pPdStruct)
     IHDR result = {};
 
     if (isValid(pPdStruct)) {
-        // IHDR is always the first chunk after the PNG signature (at offset 8)
-        CHUNK ihdrChunk = _readChunk(8);
+        CHUNK ihdrChunk = _readChunk(_getIHDROffset());
 
         if (ihdrChunk.bValid && ihdrChunk.sName == "IHDR" && ihdrChunk.nDataSize == 13) {
             result.nWidth = read_uint32(ihdrChunk.nDataOffset, true);       // Big-endian
