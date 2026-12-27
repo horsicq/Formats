@@ -198,7 +198,7 @@ bool decodeZipFileName(const QByteArray &baRawName, quint16 nFlags, const QByteA
             break;
         }
 
-        if ((nHeaderID == ZIP_EXTRA_UNICODE_PATH) && (nDataSize >= 5)) {
+        if ((nHeaderID == ZIP_EXTRA_UNICODE_PATH) && (nDataSize > 5)) {
             const char *pData = baExtraField.constData() + nOffset + 4;
             if (((quint8)pData[0] == 1) && (XBinary::_read_uint32(pData + 1) == nRawNameCRC)) {
                 QString sUnicodeName;
