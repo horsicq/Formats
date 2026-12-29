@@ -99,6 +99,7 @@
 #include "xis14sfxarchive.h"
 #include "../XArchive/installers/xissetupstream.h"
 #include "xlegacystorearchive.h"
+#include "xzlib.h"
 // Floppy disk images (FAT, MSA): Detect It Easy builds with USE_STATICUNPACKER only and
 // must still type and expand them (cdie does, xx_scan_floppy.c).
 #include "xfatimage.h"
@@ -437,7 +438,6 @@
 #include "xzoo.h"
 #include "xstk.h"
 #include "xxz.h"
-#include "xzlib.h"
 #include "xzpaq.h"
 #include "xzstd.h"
 #include "xwarc.h"

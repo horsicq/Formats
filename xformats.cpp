@@ -716,8 +716,8 @@ static XBinary *createInstanceArc4(XBinary::FT fileType, QIODevice *pDevice)
 XBinary *XFormats::createClass(XBinary::FT fileType, QIODevice *pDevice, bool bIsImage, XADDR nModuleAddress)
 {
 #if !defined(USE_ARCHIVE) && defined(USE_STATICUNPACKER)
-    // Floppy disk images also without USE_ARCHIVE (Detect It Easy); a USE_ARCHIVE build creates
-    // them in its archive chain below.
+    // Detect It Easy links these readers even without the full archive detection chain.
+    if (XBinary::checkFileType(XBinary::FT_ZLIB, fileType)) return new XZlib(pDevice);
     if (XBinary::checkFileType(XBinary::FT_FAT, fileType)) return new XFATImage(pDevice);
     if (XBinary::checkFileType(XBinary::FT_MSA, fileType)) return new XMSA(pDevice);
 #endif

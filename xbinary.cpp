@@ -10062,7 +10062,6 @@ QVector<XBinary::MS_RECORD> XBinary::multiSearch_ansiStrings(_MEMORY_MAP *pMemor
 QVector<XBinary::MS_RECORD> XBinary::multiSearch_unicodeStrings(_MEMORY_MAP *pMemoryMap, qint64 nOffset, qint64 nSize, STRINGSEARCH_OPTIONS ssOptions,
                                                                 PDSTRUCT *pPdStruct)
 {
-    XBinary *guardedThis = this;
     PDSTRUCT pdStructEmpty = XBinary::createPdStruct();
 
     if (!pPdStruct) {
@@ -10114,9 +10113,9 @@ QVector<XBinary::MS_RECORD> XBinary::multiSearch_unicodeStrings(_MEMORY_MAP *pMe
     }
 
     char *pBuffer = new (std::nothrow) char[BUFFER_SIZE];
-    quint16 *pUnicodeBuffer[2];  // Two buffers for even/odd parity
-    pUnicodeBuffer[0] = new (std::nothrow) quint16[ssOptions.nMaxLenght + 1];
-    pUnicodeBuffer[1] = new (std::nothrow) quint16[ssOptions.nMaxLenght + 1];
+    char16_t *pUnicodeBuffer[2];  // Two buffers for even/odd parity
+    pUnicodeBuffer[0] = new (std::nothrow) char16_t[ssOptions.nMaxLenght];
+    pUnicodeBuffer[1] = new (std::nothrow) char16_t[ssOptions.nMaxLenght];
 
     if (!pBuffer || !pUnicodeBuffer[0] || !pUnicodeBuffer[1]) {
         delete[] pBuffer;
@@ -10126,15 +10125,20 @@ QVector<XBinary::MS_RECORD> XBinary::multiSearch_unicodeStrings(_MEMORY_MAP *pMe
         return listResult;
     }
 
-    qint64 nCurrentUnicodeSize[2] = {0, 0};  // Track both parities
-    qint64 nCurrentUnicodeOffset[2] = {0, 0};
-    char cPrevSymbol = 0;  // For building 16-bit Unicode characters
+    // Each byte alignment has its own decoder, including across reads.
+    // Minimum length counts scalars, while the record capacity counts UTF-16 units.
+    struct UnicodeRun {
+        qint64 nOffset;
+        qint64 nUnits;
+        qint64 nCharacters;
+        quint16 nHigh;
+        bool bFull;
+    } runs[2] = {};
 
     qint32 _nFreeIndex = XBinary::reservePdStructRecord(pPdStruct, nSize);
 
     bool bLimitReached = false;
 
-    // OPTIMIZATION: Pre-compile regex once instead of creating it for every string!
     QRegularExpression regex;
     QRegularExpression *pRegex = nullptr;
     if (ssOptions.sMask != "") {
@@ -10145,9 +10149,26 @@ QVector<XBinary::MS_RECORD> XBinary::multiSearch_unicodeStrings(_MEMORY_MAP *pMe
 #endif
     }
 
-    const bool bNeedStringFilter = ssOptions.bLinks || (pRegex != nullptr);
-    bool bIsStart = true;  // Track if we're at the start of processing
+    auto finishRun = [&](qint32 nParity, bool bTerminated) {
+        UnicodeRun &run = runs[nParity];
+        if ((run.nCharacters >= ssOptions.nMinLenght) && run.nUnits && (!ssOptions.bNullTerminated || bTerminated)) {
+            MS_RECORD record = {};
+            record.nValueType = VT_U;
+            // A pair that cannot fit leaves one unit free. Its prefix size
+            // alone cannot distinguish truncation from an exact fit.
+            if (run.bFull && (run.nUnits < ssOptions.nMaxLenght)) record.nInfo = MS_RECORD::UTF16LE_PREFIX;
+            _setMSRecordSize(&record, run.nUnits * 2, VT_U, true);
+            _setMSRecordLocation(&record, pMemoryMap, run.nOffset);
 
+            const QString sString = QString::fromUtf16(pUnicodeBuffer[nParity], (qint32)run.nUnits);
+            if (_addMultiSearchStringRecordOptimized(&listResult, &record, sString, &ssOptions, pRegex)) {
+                bLimitReached = _retainBestMSRecords(&listResult, ssOptions.nLimit) || bLimitReached;
+            }
+        }
+        run = {};
+    };
+
+    quint8 nPrevious = 0;
     while (bProgressOwnerAlive && (_nSize > 0) && (!(pPdStruct->bIsStop))) {
         qint64 nCurrentSize = qMin((qint64)BUFFER_SIZE, _nSize);
 
@@ -10161,95 +10182,39 @@ QVector<XBinary::MS_RECORD> XBinary::multiSearch_unicodeStrings(_MEMORY_MAP *pMe
             break;
         }
 
-        // Process buffer byte-by-byte to build Unicode (UTF-16) characters
-        // Unicode strings are 16-bit (2 bytes per character)
         for (qint64 i = 0; (i < nCurrentSize) && isPdStructNotCanceled(pPdStruct); i++) {
-            char cSymbol = *(pBuffer + i);
-            bool bIsEnd = ((i == (nCurrentSize - 1)) && (_nSize == nCurrentSize));
-            qint32 nParity = (_nOffset + i) % 2;  // Track even/odd byte position
+            const qint64 nPosition = _nOffset + i;
+            const quint16 nUnit = nPrevious | ((quint8)pBuffer[i] << 8);
+            nPrevious = (quint8)pBuffer[i];
+            if (nPosition == nOffset) continue;
 
-            if (!bIsStart) {
-                // Build 16-bit Unicode character (little-endian by default)
-                quint16 nCode = (quint8)cPrevSymbol + ((quint8)cSymbol << 8);
-
-                // Check if this is a valid Unicode character.
-                const bool bIsUnicodeSymbol = isUnicodeSymbol(nCode, true);
-
-                if (bIsUnicodeSymbol) {
-                    if (nCurrentUnicodeSize[nParity] == 0) {
-                        // Start of new Unicode string (offset points to first byte of first char)
-                        nCurrentUnicodeOffset[nParity] = _nOffset + i - 1;
-                    }
-
-                    if (nCurrentUnicodeSize[nParity] < ssOptions.nMaxLenght) {
-                        *(pUnicodeBuffer[nParity] + nCurrentUnicodeSize[nParity]) = nCode;
-                        nCurrentUnicodeSize[nParity]++;
-                    }
-                }
-
-                // Check if string ended
-                if (((!bIsUnicodeSymbol) || bIsEnd) && (nCurrentUnicodeSize[nParity] > 0)) {
-                    if (nCurrentUnicodeSize[nParity] >= ssOptions.nMinLenght) {
-                        pUnicodeBuffer[nParity][nCurrentUnicodeSize[nParity]] = 0;
-                        const bool bAdd = !ssOptions.bNullTerminated || ((!bIsUnicodeSymbol) && (nCode == 0));
-
-                        if (bAdd) {
-                            MS_RECORD record = {};
-                            record.nValueType = VT_U;
-                            _setMSRecordSize(&record, nCurrentUnicodeSize[nParity] * 2, VT_U, true);
-                            _setMSRecordLocation(&record, pMemoryMap, nCurrentUnicodeOffset[nParity]);
-
-                            if (!bNeedStringFilter) {
-                                record.sValue = QString::fromUtf16(reinterpret_cast<const char16_t *>(pUnicodeBuffer[nParity]), (qint32)nCurrentUnicodeSize[nParity]);
-                                listResult.append(record);
-                                bLimitReached = _retainBestMSRecords(&listResult, ssOptions.nLimit) || bLimitReached;
-                            } else {
-                                const QString sString =
-                                    QString::fromUtf16(reinterpret_cast<const char16_t *>(pUnicodeBuffer[nParity]), (qint32)nCurrentUnicodeSize[nParity]);
-                                if (_addMultiSearchStringRecordOptimized(&listResult, &record, sString, &ssOptions, pRegex)) {
-                                    bLimitReached = _retainBestMSRecords(&listResult, ssOptions.nLimit) || bLimitReached;
-                                }
-                            }
-                        }
-                    }
-
-                    nCurrentUnicodeSize[nParity] = 0;
-                }
-
-                // Handle the other parity at end of file. It cannot be
-                // considered null-terminated because no complete delimiter
-                // code unit was observed for that lane.
-                if (bIsEnd) {
-                    const qint32 nOtherParity = (nParity == 1) ? 0 : 1;
-
-                    if ((!ssOptions.bNullTerminated) && (nCurrentUnicodeSize[nOtherParity] >= ssOptions.nMinLenght)) {
-                        pUnicodeBuffer[nOtherParity][nCurrentUnicodeSize[nOtherParity]] = 0;
-
-                        MS_RECORD record = {};
-                        record.nValueType = VT_U;
-                        _setMSRecordSize(&record, nCurrentUnicodeSize[nOtherParity] * 2, VT_U, true);
-                        _setMSRecordLocation(&record, pMemoryMap, nCurrentUnicodeOffset[nOtherParity]);
-
-                        if (!bNeedStringFilter) {
-                            record.sValue =
-                                QString::fromUtf16(reinterpret_cast<const char16_t *>(pUnicodeBuffer[nOtherParity]), (qint32)nCurrentUnicodeSize[nOtherParity]);
-                            listResult.append(record);
-                            bLimitReached = _retainBestMSRecords(&listResult, ssOptions.nLimit) || bLimitReached;
-                        } else {
-                            const QString sString =
-                                QString::fromUtf16(reinterpret_cast<const char16_t *>(pUnicodeBuffer[nOtherParity]), (qint32)nCurrentUnicodeSize[nOtherParity]);
-                            if (_addMultiSearchStringRecordOptimized(&listResult, &record, sString, &ssOptions, pRegex)) {
-                                bLimitReached = _retainBestMSRecords(&listResult, ssOptions.nLimit) || bLimitReached;
-                            }
-                        }
-                    }
-
-                    nCurrentUnicodeSize[nOtherParity] = 0;
-                }
+            const qint32 nParity = nPosition % 2;
+            UnicodeRun &run = runs[nParity];
+            // An unpaired high surrogate ends the old run. Reprocess the
+            // current unit so the next valid character is never skipped.
+            if (run.nHigh && !QChar::isLowSurrogate(nUnit)) finishRun(nParity, false);
+            if (QChar::isHighSurrogate(nUnit)) {
+                run.nHigh = nUnit;
+                continue;
             }
 
-            cPrevSymbol = cSymbol;
-            bIsStart = false;
+            const quint32 nCode = run.nHigh ? QChar::surrogateToUcs4(run.nHigh, nUnit) : nUnit;
+            const bool bPrintable = nCode < 0x80 ? (nCode >= 0x20 && nCode < 0x7F) : QChar::isPrint(nCode);
+            if (!bPrintable || (nCode == 0x2028) || (nCode == 0x2029)) {
+                finishRun(nParity, nCode == 0);
+                continue;
+            }
+
+            const qint32 nWidth = run.nHigh ? 2 : 1;
+            if (!run.nCharacters) run.nOffset = nPosition + 1 - nWidth * 2;
+            ++run.nCharacters;
+            // Keep a contiguous prefix and never split a surrogate pair at the cap.
+            if (run.nUnits + nWidth > ssOptions.nMaxLenght) run.bFull = true;
+            if (!run.bFull) {
+                if (run.nHigh) pUnicodeBuffer[nParity][run.nUnits++] = run.nHigh;
+                pUnicodeBuffer[nParity][run.nUnits++] = nUnit;
+            }
+            run.nHigh = 0;
         }
 
         _nSize -= nCurrentSize;
@@ -10259,6 +10224,12 @@ QVector<XBinary::MS_RECORD> XBinary::multiSearch_unicodeStrings(_MEMORY_MAP *pMe
             bProgressOwnerAlive = false;
             break;
         }
+    }
+
+    if (bProgressOwnerAlive && !bReadError && isPdStructNotCanceled(pPdStruct)) {
+        // EOF and partial trailing units are never NUL terminators.
+        finishRun(0, false);
+        finishRun(1, false);
     }
 
     if (bProgressOwnerAlive && bReadError) {

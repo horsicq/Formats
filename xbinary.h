@@ -2778,6 +2778,9 @@ public:
     };
 
     struct MS_RECORD {
+        // VT_U nInfo value for a little-endian prefix cut before a surrogate pair.
+        enum { UTF16LE_PREFIX = 0x8000 };
+
         XADDR nRelOffset;
         qint16 nRegionIndex;
         quint16 nValueType;
