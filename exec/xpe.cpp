@@ -107,7 +107,8 @@ XBinary::XIDSTRING _TABLE_XPE_ImageFileHeaderMachines[] = {
     {0x01f1, "POWERPCFP"}, {0x01f2, "POWERPCBE"}, {0x0200, "IA64"},     {0x0266, "MIPS16"},      {0x0284, "ALPHA64"},
     {0x0366, "MIPSFPU"},   {0x0466, "MIPSFPU16"}, {0x0520, "TRICORE"},  {0x0CEF, "CEF"},         {0x0EBC, "EBC"},
     {0x5032, "RISCV32"},   {0x5064, "RISCV64"},   {0x5128, "RISCV128"}, {0x6232, "LOONGARCH32"}, {0x6264, "LOONGARCH64"},
-    {0x8664, "AMD64"},     {0x9041, "M32R"},      {0xAA64, "ARM64"},    {0xC0EE, "CEE"},         {0xfd1d, "AMD64_LINUX_NI"},
+    {0x8664, "AMD64"},     {0x9041, "M32R"},      {0xA641, "ARM64EC"},  {0xA64E, "ARM64X"},       {0xAA64, "ARM64"},
+    {0xC0EE, "CEE"},       {0xfd1d, "AMD64_LINUX_NI"},
 };
 
 XBinary::XIDSTRING _TABLE_XPE_ImageFileHeaderCharacteristics[] = {
@@ -540,6 +541,7 @@ XBinary::MODE XPE::getMode()
     nMachine = _getMachine(nMachine);
 
     if ((nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_AMD64) || (nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_IA64) || (nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_ARM64) ||
+        (nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_ARM64EC) || (nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_ARM64X) ||
         (nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_ALPHA64) || (nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_RISCV64) ||
         (nMachine == XPE_DEF::S_IMAGE_FILE_MACHINE_LOONGARCH64)) {
         result = MODE_64;
