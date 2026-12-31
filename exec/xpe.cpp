@@ -301,7 +301,8 @@ XBinary::XIDSTRING _TABLE_XPE_ComImageFlags[] = {
 XBinary::XIDSTRING _TABLE_XPE_DebugTypes[] = {
     {0, "UNKNOWN"},     {1, "COFF"},        {2, "CODEVIEW"},      {3, "FPO"},     {4, "MISC"},        {5, "EXCEPTION"},
     {6, "FIXUP"},       {7, "OMAP_TO_SRC"}, {8, "OMAP_FROM_SRC"}, {9, "BORLAND"}, {10, "RESERVED10"}, {11, "CLSID"},
-    {12, "VC_FEATURE"}, {13, "POGO"},       {14, "ILTCG"},        {15, "MPX"},    {16, "REPRO"},      {20, "EX_DLLCHARACTERISTICS"},
+    {12, "VC_FEATURE"}, {13, "POGO"},       {14, "ILTCG"},        {15, "MPX"},    {16, "REPRO"},      {17, "EMBEDDEDPORTABLEPDB"},
+    {18, "SPGO"},       {19, "PDBCHECKSUM"}, {20, "EX_DLLCHARACTERISTICS"}, {21, "PERFMAP"},
 };
 
 XBinary::XIDSTRING _TABLE_XPE_ResourcesFixedFileInfoSignatures[] = {
