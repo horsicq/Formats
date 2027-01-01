@@ -10199,7 +10199,11 @@ QVector<XBinary::MS_RECORD> XBinary::multiSearch_unicodeStrings(_MEMORY_MAP *pMe
             }
 
             const quint32 nCode = run.nHigh ? QChar::surrogateToUcs4(run.nHigh, nUnit) : nUnit;
-            const bool bPrintable = nCode < 0x80 ? (nCode >= 0x20 && nCode < 0x7F) : QChar::isPrint(nCode);
+            // Broad BMP ranges turn arbitrary byte pairs (even plain ASCII)
+            // into CJK text. Preserve the traditional default character set,
+            // with full-script extraction available explicitly.
+            const bool bAllowed = ssOptions.bFullUnicode || nCode > 0xFFFF || isUnicodeSymbol((quint16)nCode, true);
+            const bool bPrintable = bAllowed && QChar::isPrint(nCode);
             if (!bPrintable || (nCode == 0x2028) || (nCode == 0x2029)) {
                 finishRun(nParity, nCode == 0);
                 continue;
