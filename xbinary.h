@@ -3388,6 +3388,7 @@ public:
         // bool bUTF8;
         bool bUnicode;
         bool bNullTerminated;
+        bool bFullUnicode = false;  // Opt in to scripts outside the traditional Latin/Cyrillic search.
         QString sMask;
         // QString sANSICodec;
         bool bLinks;
